@@ -396,6 +396,12 @@ class DesignClient:
 
         element_results = []
         for el in elements:
+            qty = el.get("quantity", 1)
+            if isinstance(qty, bool) or not isinstance(qty, int) or qty < 1:
+                raise ValueError(
+                    f"Element {el.get('element_name')!r} of template {name!r} has "
+                    f"quantity {qty!r}; it must be a whole number of at least 1."
+                )
             has_component = "component" in el and el["component"] is not None
             has_child     = "child_template" in el and el["child_template"] is not None
             if has_component == has_child:

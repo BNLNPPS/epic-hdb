@@ -296,7 +296,15 @@ the *why*.
 | `quantity` | Number of this element required (applies to either kind) |
 
 Exactly one of `component` or `child_design` is set per element
-(`element_type()` returns `"COMPONENT"` or `"DESIGN"` based on which).
+(`element_type()` returns `"COMPONENT"` or `"DESIGN"` based on which), and
+`quantity` is at least 1. A design also can never contain itself, directly
+or through deeper nesting. All three rules are enforced the same three ways
+as for template elements: `DesignElement.clean()` (so the admin shows a
+friendly error), `save()` (which always calls `clean()`, covering the web
+views, `hdb_client` and scripts), and database `CheckConstraint`s as a
+backstop against anything that bypasses `save()` (`bulk_create`, raw SQL).
+The deeper-cycle check compares across rows, so it is Python-only; the DB
+constraint only catches a design that is directly its own child.
 
 **`DesignElementInstance`** — a separate join table, *not* a field on
 `DesignElement`: one row per physical `ComponentInstance` installed into one
@@ -330,7 +338,8 @@ just a UI check.
 Exactly one of `component` or a template reference (`child_template`/
 `child_template_name`) is set per element (`element_type()` returns
 `"COMPONENT"` or `"TEMPLATE"` based on which — the latter regardless of
-whether the reference has resolved yet), enforced three ways:
+whether the reference has resolved yet) and `quantity` is at least 1,
+enforced three ways:
 `DesignTemplateElement.clean()`/`save()` (a friendly `ValidationError` on
 every write path — the web UI, `hdb_client`, direct ORM use), and a
 database `CheckConstraint` as a backstop against anything that bypasses
@@ -370,10 +379,10 @@ now structurally parallel:
 | An element can point at | A `Component` **or** another `Design` | A `Component` **or** another `DesignTemplate` |
 | Nests its own kind? | Yes, natively (`child_design`) | Yes, natively (`child_template`) |
 | Physical tracking | `DesignElementInstance` pins real `ComponentInstance`s into slots | None on the placeholder itself — but `product_component` lets the *template as a whole* have a trackable product |
-| Can reference itself, at any depth? | No restriction in the schema (not applicable — nothing instantiates into itself) | **Never** — `DesignTemplateElement.save()` rejects a `child_template` link that would let a template (in)directly nest itself |
+| Can reference itself, at any depth? | **Never** — `DesignElement.save()` rejects a `child_design` link that would let a design (in)directly contain itself | **Never** — `DesignTemplateElement.save()` rejects a `child_template` link that would let a template (in)directly nest itself |
 | Can nest a template from a different project or owner_group? | Not applicable | **Never** — `child_template` must share both `project` and `owner_group` with its parent template (`DesignTemplate.can_nest`) |
 | Locking | None of its own | **Locked** once any `Design` references it as `template` |
-| Who can delete it | Any `owner_group` member, or a superuser | **Superuser only**, only while unlocked, and only while not nested inside another template (`child_template` is `PROTECT`ed) |
+| Who can delete it | Any `owner_group` member, or a superuser — and only if it is not a sub-assembly of another design | **Superuser only**, only while unlocked, and only while not nested inside another template (`child_template` is `PROTECT`ed) |
 
 ```
 DesignTemplate "BTOF Stave"
@@ -391,9 +400,8 @@ DesignTemplate "BTOF Stave"
 
 Beyond the cycle rule, a `child_template` must also share the parent
 template's `project` and `owner_group` (`DesignTemplate.can_nest`,
-enforced the same three-layer way — the "Add Placeholder" dropdown only
-ever *offers* in-scope templates, and `DesignTemplateElement.clean()` is
-the actual enforcement against a direct POST or `hdb_client` call).
+enforced by `DesignTemplateElement.clean()`/`save()` on every write path,
+including a YAML load through `hdb_client`).
 Nesting a sub-assembly from an unrelated project has no physical meaning,
 and the group that owns a template is responsible for everything
 physically built into it at every level — a BTOF assembly can't be built
@@ -413,8 +421,9 @@ larger and tracked as one serialized unit).
 
 #### Instantiation and locking
 
-A `DesignTemplate` starts **unlocked**: any member of its `owner_group` (or
-a superuser) can add, remove, or resize its placeholders. Instantiating it —
+A `DesignTemplate` starts **unlocked**. Its placeholders are defined in a
+YAML file and loaded with `hdb_client` / `hdb load-template`; the web UI's
+template page is read-only (see [Web UI](#web-ui)). Instantiating it —
 via "New from Template" on the Designs page, or programmatically — creates a
 real `Design` with `template` set and one `DesignElement` per placeholder.
 For a `TEMPLATE`-type placeholder, instantiation **recurses**: a child
@@ -428,13 +437,13 @@ is walked (`DesignBOMView.walk()` / `_build_bom()`), not that many separate
 `Design` rows.
 
 The instant **any** `Design` exists with that `template`, the template
-**locks**: every editing and deletion control disappears, checked
-server-side (`template.designs.exists()`), not just hidden in the UI. This
-guarantees "instantiated from BEMC tower" always means the same bill of
-placeholders, no matter when you look. The lock isn't a stored flag, so it's
-automatically reversible — delete the last `Design` built from a template
-and it becomes editable (and deletable) again immediately. `Design` deletion
-itself carries none of these restrictions.
+**locks**. What the lock actually protects today is **deletion**: the
+"Delete Template" control disappears and the delete is refused
+server-side (`template.designs.exists()`), in both the web UI and
+`hdb_client`. The lock isn't a stored flag, so it's automatically
+reversible — delete the last `Design` built from a template and the
+template becomes deletable again immediately. See "Known limitations"
+below for what the lock does *not* cover.
 
 **Deleting a template** is further restricted to **superusers only** (even
 more restrictive than editing, which any `owner_group` member can do), and
@@ -442,6 +451,103 @@ is blocked while it's referenced as another template's `child_template`
 placeholder (`PROTECT`ed at the database level — remove the placeholder, or
 delete the referencing template, first). See `client/README.md` for the
 exact CLI/API/web-UI mechanics and real output.
+
+#### How it all fits together: from template to built design
+
+The two models answer different questions. A **template** says *what an
+assembly is made of* — a list of placeholders ("4 sensors, 4 readout
+ASICs, 8 stavelets"), with no physical items in it. A **design** is *one
+real attempt to build it* — the same list of slots, which people then fill
+with specific serialized inventory items as the physical parts arrive.
+Templates are reusable blueprints maintained as YAML; designs are working
+records that change as the build progresses.
+
+```
+YAML file ──load──▶ DesignTemplate ──instantiate──▶ Design ──install──▶ ComponentInstances
+ (git)              (blueprint)      (once per       (slots, one        (physical items from
+                    + nested         build)          location)          inventory, one slot each)
+                    sub-templates
+```
+
+1. **Define the template.** Write the YAML (format in `client/README.md`)
+   and load it with `hdb load-template`. The file is the source of truth;
+   the template records the file's path, SHA-256 and git commit so
+   `hdb verify-template` can later report drift between file and database.
+   Sub-assemblies are named by `child_template`, and may be uploaded in
+   any order (see "Asynchronous, order-independent loading").
+2. **Wait for completeness.** A template is usable only when it is
+   *complete* — every placeholder beneath it, at every level, resolves to
+   a real component or a complete sub-template. The template page names
+   whatever is still pending.
+3. **Instantiate.** "New from Template" on the Designs page, by a member
+   of the template's `owner_group` (or a superuser), with a unique design
+   name. The whole tree is created in one transaction (all or nothing):
+   one `Design` per template level, one `DesignElement` per placeholder,
+   `quantity` copied over. The requester becomes `owner_user`; the
+   `owner_group` comes from the template. Auto-created sub-designs are
+   named `<parent design> / <element name>` (with ` (2)`, ` (3)` … on a
+   name clash). A log entry is written on the new design. From here on the
+   design is an independent copy: later template changes do not reach it.
+4. **Choose the assembly location.** A design is built in exactly one
+   place. Until one is picked, the page asks for it and offers no
+   installation controls. Moving a design moves **everything in it**
+   together, atomically: sub-designs at every depth and every installed
+   inventory item (which also get their own log entries). The move is
+   refused, changing nothing, if a sub-design is also used by a design
+   outside this tree, if the target is blank or not a room (or a cabinet
+   or shelf in one) while items are installed, or if the user may not edit
+   every design and instance in the tree. Installed items cannot be moved
+   on their own — their location follows the design.
+5. **Install inventory items into slots.** On a design's own page, each
+   component slot shows a `k/N` progress badge (`N` = `quantity`) and a
+   picker. An item is accepted only if **all** of these hold, otherwise
+   the request is ignored: the design has a location; the item is an
+   instance of that slot's component; it is stored at the design's
+   location; it is not installed anywhere else in the database (also
+   enforced by a unique constraint); and the slot has a free place. The
+   "x" next to an installed tag frees the slot again. Each install and
+   removal is logged on the design. Rows belonging to a sub-design are
+   edited on that sub-design's own page. An installed item cannot be
+   deleted from inventory until it is removed from its slot.
+6. **Read the Bill of Materials.** The design page lists the full tree,
+   indented, with installed items shown against their slots. The API
+   (`/api/designs/<id>/bom/`) flattens it: component quantities are
+   multiplied down through nesting (a sub-design element with `quantity`
+   144 counts its child's contents 144 times — one exemplar child
+   design, not 144 rows) and summed per component.
+7. **Delete, if needed.** Any `owner_group` member (or a superuser) may
+   delete a design, unless it is a sub-assembly of another design (remove
+   it from there first). Its elements, slot assignments, properties and
+   log entries go with it; the inventory items that were installed stay
+   in inventory and become free. Sub-designs created for it are deleted
+   too — unless a design outside the deleted tree also uses them, in
+   which case they are kept. Deleting the last design built from a
+   template unlocks that template.
+
+**Who may do what** (enforced server-side on every POST): instantiating,
+editing slots, setting the location and deleting a design all need
+membership of the design's `owner_group`, or superuser. Creating a
+template needs membership of the chosen group (any group for a
+superuser); deleting one is superuser-only.
+
+**Where the structure comes from.** The web UI has no control to add or
+remove elements of an existing design, or placeholders of a template —
+the structure of a design comes from its template (or the admin), and
+the structure of a template comes from YAML. This keeps the git-tracked
+file the single source of truth.
+
+#### Known limitations
+
+* **The template lock covers deletion, not content.** Reloading a YAML into
+  a template that already has designs *adds* any new placeholders in the
+  file, leaves existing placeholders' quantities untouched (a changed
+  quantity in the file is ignored), and does **not** remove placeholders
+  that were dropped from the file. Designs already built are not affected,
+  but the template can quietly stop matching what they were built from;
+  `hdb verify-template` reports the drift.
+* **Designs do not record a template version.** `Design.template` names the
+  template only; there is no revision number, so "instantiated from BEMC
+  tower" cannot say *which revision* of it.
 
 ---
 
@@ -559,8 +665,8 @@ A server-rendered web UI (separate from `/admin/`) lives at `/`, built from
 | Dashboard | At-a-glance counts across all domains |
 | Components | Catalog browsing/search, add properties, create instances, transfer ownership |
 | Inventory | Instance browsing/search, QR code page, delete (if not installed in a design), transfer ownership, update location/identifiers |
-| Design Templates | Browse, create, edit placeholders, and (superuser) delete unlocked templates |
-| Designs | Browse, "New from Template", assign/unassign installed instances, update location, delete |
+| Design Templates | Browse (placeholders are read-only — they come from YAML), create an empty template, and (superuser) delete unlocked, un-nested templates |
+| Designs | Browse, "New from Template", assign/unassign installed instances, update location (moves the whole tree), delete |
 | Systems | Technical systems with component/instance counts |
 | Institutions | Institution list |
 | Users | User list with institution/group info |

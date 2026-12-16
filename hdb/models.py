@@ -910,6 +910,8 @@ class DesignTemplateElement(models.Model):
     description  = models.TextField(blank=True)
 
     def clean(self):
+        if self.quantity is None or self.quantity < 1:
+            raise ValidationError("Quantity must be at least 1.")
         has_component     = self.component_id is not None
         is_template_slot  = bool(self.child_template_name)
         if has_component == is_template_slot:  # both set, or neither -- exactly one required
@@ -992,6 +994,10 @@ class DesignTemplateElement(models.Model):
                     (models.Q(component__isnull=True) & ~models.Q(child_template_name=""))
                 ),
                 name="designtemplateelement_exactly_one_of_component_or_child_template",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(quantity__gte=1),
+                name="designtemplateelement_quantity_at_least_one",
             ),
         ]
 
@@ -1097,6 +1103,32 @@ class Design(OwnedModel):
     def __str__(self):
         return self.name
 
+    def descendant_design_ids(self):
+        """Set of every Design id reachable from this design by following
+        DesignElement.child_design edges, at any depth (this design's own
+        id is never included unless a cycle already exists). Iterative with
+        a visited set, so it terminates even on a pre-existing cycle."""
+        seen, frontier = set(), [self.pk]
+        while frontier:
+            current = frontier.pop()
+            for child_id in (DesignElement.objects.filter(design_id=current)
+                             .exclude(child_design__isnull=True)
+                             .values_list("child_design_id", flat=True)):
+                if child_id not in seen:
+                    seen.add(child_id)
+                    frontier.append(child_id)
+        return seen
+
+    def would_create_cycle(self, candidate_child):
+        """True if making `candidate_child` a sub-design of this design
+        would let this design reach itself again -- candidate_child IS this
+        design, or this design already appears somewhere beneath it. A
+        physical assembly can never contain itself at any depth (same rule
+        as DesignTemplate.would_create_cycle for templates)."""
+        if candidate_child.pk == self.pk:
+            return True
+        return self.pk in candidate_child.descendant_design_ids()
+
     class Meta:
         ordering = ["name"]
 
@@ -1110,9 +1142,37 @@ class DesignElement(models.Model):
     quantity           = models.PositiveIntegerField(default=1)
     description        = models.TextField(blank=True)
 
+    def clean(self):
+        """An element is either a catalog Component placeholder or a
+        sub-design -- exactly one -- with a quantity of at least 1, and a
+        design can never contain itself at any depth. Same rules, same
+        layers as DesignTemplateElement: clean() (so the admin form shows
+        a friendly error), save() (which always calls clean(), covering
+        the web views, hdb_client and scripts) and the database
+        CheckConstraints in Meta (a backstop for bulk_create/raw SQL). The
+        deeper-cycle check needs other rows, so it is Python-only."""
+        super().clean()
+        if self.quantity is None or self.quantity < 1:
+            raise ValidationError("Quantity must be at least 1.")
+        if (self.component_id is not None) == (self.child_design_id is not None):
+            raise ValidationError(
+                "A design element must reference exactly one of component or "
+                "child design, not both or neither."
+            )
+        # design_id is None while a new Design is being created together
+        # with its elements (admin inline) -- nothing to walk yet.
+        if self.child_design_id is not None and self.design_id is not None:
+            if self.design.would_create_cycle(self.child_design):
+                raise ValidationError(
+                    f"{self.child_design.name!r} can't be a sub-design of "
+                    f"{self.design.name!r} -- a design can never contain itself, "
+                    f"directly or through further nesting."
+                )
+
     def save(self, *args, **kwargs):
         if not self.id:
             self.id = str(uuid.uuid4())
+        self.clean()
         super().save(*args, **kwargs)
 
     def element_type(self):
@@ -1124,6 +1184,24 @@ class DesignElement(models.Model):
     class Meta:
         ordering = ["element_name"]
         unique_together = [("design", "element_name")]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(component__isnull=False, child_design__isnull=True) |
+                    models.Q(component__isnull=True, child_design__isnull=False)
+                ),
+                name="designelement_exactly_one_of_component_or_child_design",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(quantity__gte=1),
+                name="designelement_quantity_at_least_one",
+            ),
+            models.CheckConstraint(
+                condition=(models.Q(child_design__isnull=True) |
+                           ~models.Q(child_design=models.F("design"))),
+                name="designelement_not_its_own_child",
+            ),
+        ]
 
 
 class DesignElementInstance(models.Model):

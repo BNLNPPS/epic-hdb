@@ -7,7 +7,7 @@ from django.contrib.auth.models import Group, User
 from django.core.management import call_command
 from django.core.exceptions import ValidationError
 from django.core.management.base import CommandError
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import ProtectedError
 from django.test import TestCase
 from django.urls import reverse
@@ -144,6 +144,34 @@ class DesignDeletion(Base):
         self.assertTrue(Design.objects.filter(pk=child.pk).exists())
         self.assertTrue(parent.elements.filter(child_design=child).exists())
 
+    def _shared_grandchild_tree(self, name_a, name_b):
+        """Top -> A -> G and Top -> B -> C -> G: G is shared by two doomed
+        sub-designs at different depths. The element names decide which
+        branch the delete walk visits first."""
+        top, a, b, c, g = (self.design(n) for n in ("Top", "A", "B", "C", "G"))
+        DesignElement.objects.create(design=top, element_name=name_a, child_design=a)
+        DesignElement.objects.create(design=top, element_name=name_b, child_design=b)
+        DesignElement.objects.create(design=a, element_name="g", child_design=g)
+        DesignElement.objects.create(design=b, element_name="c", child_design=c)
+        DesignElement.objects.create(design=c, element_name="g", child_design=g)
+        return top, g
+
+    def test_shared_grandchild_deleted_with_tree_whichever_branch_is_visited_first(self):
+        for name_a, name_b in (("a", "b"), ("b", "a")):
+            with self.subTest(order=(name_a, name_b)):
+                top, _ = self._shared_grandchild_tree(name_a, name_b)
+                r = self.client.post(reverse("design-delete", args=[top.pk]))
+                self.assertEqual(r.status_code, 302)
+                self.assertEqual(Design.objects.count(), 0)  # nothing orphaned
+                DesignElement.objects.all().delete()
+
+    def test_subdesign_also_used_outside_the_deleted_tree_is_kept(self):
+        top, g = self._shared_grandchild_tree("a", "b")
+        outside = self.design("Outside")
+        DesignElement.objects.create(design=outside, element_name="g", child_design=g)
+        self.client.post(reverse("design-delete", args=[top.pk]))
+        self.assertEqual(set(Design.objects.values_list("name", flat=True)), {"Outside", "G"})
+
     def test_deleting_parent_cascades_exclusive_children_only(self):
         parent, child, grand = self.design("P"), self.design("C1"), self.design("C2")
         shared, other = self.design("Shared"), self.design("Other")
@@ -238,6 +266,10 @@ class YamlProvenance(Base):
                      f"    quantity: {qty}\n    component: C\n")
         self.addCleanup(os.unlink, path)
         return path
+
+    def test_loader_rejects_quantity_below_one(self):
+        with self.assertRaises(ValueError):
+            self._client().designs.load_templates_from_yaml(self._write(0))
 
     def test_drifted_template_not_restamped(self):
         from .models import DesignTemplate
@@ -1169,3 +1201,57 @@ class InstanceRequiresLocation(Base):
         i = self.instance()
         with self.assertRaises(IntegrityError):  # bypasses save(), e.g. a bulk update
             ComponentInstance.objects.filter(pk=i.pk).update(location=None)
+
+
+class DesignElementValidation(Base):
+    def test_neither_component_nor_child_refused(self):
+        with self.assertRaises(ValidationError):
+            DesignElement.objects.create(design=self.design(), element_name="n")
+
+    def test_both_component_and_child_refused(self):
+        with self.assertRaises(ValidationError):
+            DesignElement.objects.create(design=self.design("D"), element_name="b",
+                                         component=self.comp, child_design=self.design("O"))
+
+    def test_quantity_below_one_refused(self):
+        with self.assertRaises(ValidationError):
+            DesignElement.objects.create(design=self.design(), element_name="z",
+                                         component=self.comp, quantity=0)
+
+    def test_design_cannot_contain_itself(self):
+        d = self.design()
+        with self.assertRaises(ValidationError):
+            DesignElement.objects.create(design=d, element_name="me", child_design=d)
+
+    def test_deeper_cycle_refused(self):
+        a, b, c = self.design("A"), self.design("B"), self.design("C")
+        DesignElement.objects.create(design=a, element_name="b", child_design=b)
+        DesignElement.objects.create(design=b, element_name="c", child_design=c)
+        with self.assertRaises(ValidationError):
+            DesignElement.objects.create(design=c, element_name="a", child_design=a)
+
+    def test_valid_shapes_accepted(self):
+        d, sub = self.design("D"), self.design("S")
+        DesignElement.objects.create(design=d, element_name="part", component=self.comp, quantity=4)
+        DesignElement.objects.create(design=d, element_name="sub", child_design=sub)
+        self.assertEqual(d.elements.count(), 2)
+
+    def test_database_backstops_reject_bypass_of_save(self):
+        d = self.design()
+        for kwargs in ({}, {"component": self.comp, "quantity": 0}, {"child_design": d}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(IntegrityError):
+                with transaction.atomic():
+                    DesignElement.objects.bulk_create([
+                        DesignElement(id="x" + str(len(kwargs)), design=d, element_name="bad", **kwargs)])
+
+    def test_template_element_quantity_below_one_refused(self):
+        t = DesignTemplate.objects.create(name="T", owner_group=self.group)
+        with self.assertRaises(ValidationError):
+            DesignTemplateElement.objects.create(template=t, element_name="z",
+                                                 component=self.comp, quantity=0)
+
+    def test_admin_inline_validation_reports_instead_of_crashing(self):
+        d = self.design()
+        el = DesignElement(design=d, element_name="n")
+        with self.assertRaises(ValidationError):
+            el.full_clean()
