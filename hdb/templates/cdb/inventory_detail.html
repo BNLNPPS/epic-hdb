@@ -245,109 +245,49 @@ dialog.modal::backdrop { background: rgba(20,23,34,.45); }
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:4px">
         <h2 style="margin:0">Properties</h2>
-        {% if can_edit_properties %}
-        <button type="button" class="btn btn-ghost" style="font-size:12.5px;padding:5px 10px" onclick="document.getElementById('add-property-modal').showModal()">
-          + Add / Override
-        </button>
-        {% endif %}
       </div>
-      {% with props=instance.effective_properties %}
-      {% if props %}
+      {% with effective=instance.effective_properties %}
+      {% if effective %}
       <div class="prop-list">
-        {% for pv in props %}
-        <div class="prop-row">
-          <span class="prop-name">{{ pv.property_type }}{% if pv.tag %} <span style="color:var(--muted);font-size:11px">({{ pv.tag }})</span>{% endif %}</span>
+        {% for ep in effective %}
+        <div class="prop-row" style="flex-wrap:wrap;gap:6px">
+          <span class="prop-name" title="{{ ep.definition.description }}">{{ ep.definition.name }}</span>
           <span class="prop-value" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            {% if pv.property_type.handler == 'document' or pv.property_type.handler == 'image' or pv.file %}
-              {% if pv.file %}
-                {% if pv.property_type.handler == 'image' %}
-                  <a href="{{ pv.file.url }}" target="_blank" rel="noopener"><img src="{{ pv.file.url }}" style="max-height:60px;max-width:120px;border-radius:6px;display:block"></a>
-                {% else %}
-                  <a href="{{ pv.file.url }}" target="_blank" rel="noopener" class="prop-link-trunc" title="{{ pv.file.name|cut:'property_files/' }}">📎 {{ pv.file.name|cut:"property_files/" }}</a>
-                {% endif %}
-              {% elif pv.value %}
-                <a href="{{ pv.value }}" target="_blank" rel="noopener" class="prop-link-trunc" title="{{ pv.value }}">{{ pv.value }}</a>
-              {% endif %}
-              {% if pv.units %}<span style="color:var(--muted);font-size:11px">{{ pv.units }}</span>{% endif %}
-            {% elif can_edit_properties %}
-              <form method="post" action="{% url 'inventory-property-update' instance.pk pv.pk %}" style="display:flex;gap:6px;align-items:center;margin:0">
+            {% if can_edit_properties and not ep.fixed %}
+              <form method="post" action="{% url 'inventory-property-update' instance.pk ep.component_property.pk %}"{% if ep.definition.value_type == 'file' %} enctype="multipart/form-data"{% endif %} style="display:flex;gap:6px;align-items:center;margin:0;flex-wrap:wrap">
                 {% csrf_token %}
-                <input type="text" name="value" value="{{ pv.value }}" placeholder="value" style="width:90px;padding:4px 7px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;color:var(--text);background:var(--surface)">
-                <input type="text" name="units" value="{{ pv.units }}" placeholder="units" style="width:55px;padding:4px 7px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;color:var(--text);background:var(--surface)">
-                <button type="submit" title="Save" style="background:none;border:1px solid var(--border);border-radius:6px;color:var(--accent);cursor:pointer;font-size:12px;padding:4px 8px;font-weight:600">Save</button>
+                {% if ep.definition.value_type == 'file' %}
+                  {% include "cdb/_prop_display.html" with d=ep.definition text=ep.display file=ep.file is_image=ep.is_image %}
+                {% endif %}
+                {% include "cdb/_prop_input.html" with d=ep.definition current=ep.input_value %}
+                <button type="submit" title="Save as this instance's own value" class="prop-save">Save</button>
               </form>
             {% else %}
-              <span>{{ pv.value }}</span>
-              {% if pv.units %}<span style="color:var(--muted);font-size:11px">{{ pv.units }}</span>{% endif %}
+              {% include "cdb/_prop_display.html" with d=ep.definition text=ep.display file=ep.file is_image=ep.is_image %}
             {% endif %}
-            {% if pv.component_instance_id %}<span class="tag green" style="font-size:10px">instance</span>{% else %}<span class="tag gray" style="font-size:10px">inherited</span>{% endif %}
+            {% if ep.fixed %}<span class="tag gray" style="font-size:10px" title="Fixed by the component; cannot be overridden">fixed</span>
+            {% elif ep.is_overridden %}<span class="tag green" style="font-size:10px">instance</span>
+            {% else %}<span class="tag gray" style="font-size:10px">inherited</span>{% endif %}
           </span>
+          {% if can_edit_properties and ep.is_overridden %}
+          <form method="post" action="{% url 'inventory-property-reset' instance.pk ep.component_property.pk %}" style="margin:0"
+                onsubmit="return confirm('Remove this instance\'s own value and go back to the component\'s value?');">
+            {% csrf_token %}
+            <button type="submit" title="Back to the component's value" class="prop-save" style="font-weight:500">Reset</button>
+          </form>
+          {% endif %}
         </div>
         {% endfor %}
       </div>
       {% else %}
-      <div class="empty" style="padding:12px 0">No properties</div>
+      <div class="empty" style="padding:12px 0">No properties. The component, {{ instance.component.name }}, has none attached.</div>
       {% endif %}
       {% endwith %}
     </div>
   </div>
 </div>
 
-{% if can_edit_properties %}
-<dialog id="add-property-modal" class="modal">
-  <form method="post" action="{% url 'inventory-detail' instance.pk %}" enctype="multipart/form-data">
-    {% csrf_token %}
-    <div class="modal-header"><h2>Add / Override Property</h2></div>
-    <div class="modal-body">
-      {% if form_error %}<div class="modal-error">{{ form_error }}</div>{% endif %}
-      <p style="font-size:12px;color:var(--muted);margin:0">
-        To override an inherited value, use the same Property Type and Tag shown on the left.
-      </p>
-      <div class="modal-field">
-        <label for="pv-type">Property Type *</label>
-        <select id="pv-type" name="property_type" required>
-          <option value="">—</option>
-          {% for pt in property_types %}
-          <option value="{{ pt.pk }}" {% if form_data.property_type == pt.pk %}selected{% endif %}>{{ pt.name }}</option>
-          {% endfor %}
-        </select>
-      </div>
-      <div class="modal-field">
-        <label for="pv-tag">Tag</label>
-        <input type="text" id="pv-tag" name="tag" value="{{ form_data.tag|default:'' }}" placeholder="match an existing tag to override it">
-      </div>
-      <div class="modal-field">
-        <label for="pv-value">Value</label>
-        <input type="text" id="pv-value" name="value" value="{{ form_data.value|default:'' }}" placeholder="text value, or a URL if not uploading a file">
-      </div>
-      <div class="modal-field">
-        <label for="pv-units">Units</label>
-        <input type="text" id="pv-units" name="units" value="{{ form_data.units|default:'' }}">
-      </div>
-      <div class="modal-field">
-        <label for="pv-file">File</label>
-        <input type="file" id="pv-file" name="file">
-        <div style="font-size:11px;color:var(--muted);margin-top:4px">For Document/Image property types — attach a file instead of (or in addition to) a value.</div>
-      </div>
-    </div>
-    <div class="modal-footer">
-      <button type="button" class="btn btn-ghost" onclick="document.getElementById('add-property-modal').close()">Cancel</button>
-      <button type="submit" class="btn btn-primary">Save</button>
-    </div>
-  </form>
-</dialog>
-<script>
-(function () {
-  var dlg = document.getElementById('add-property-modal');
-  dlg.addEventListener('click', function (e) {
-    if (e.target === dlg) dlg.close();
-  });
-  {% if open_modal %}
-  dlg.showModal();
-  {% endif %}
-})();
-</script>
-{% endif %}
+
 
 <dialog id="qr-modal" class="modal">
   <div class="modal-header"><h2>QR Code</h2></div>

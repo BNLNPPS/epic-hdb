@@ -203,49 +203,52 @@ dialog.modal::backdrop { background: rgba(20,23,34,.45); }
         </button>
         {% endif %}
       </div>
-      {% if component.properties.all %}
+      {% if prop_groups %}
       <div class="prop-list">
         {% for group in prop_groups %}
           {% if prop_groups|length > 1 %}
           <div style="font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em;margin:{% if not forloop.first %}10px{% else %}0{% endif %} 0 2px">{{ group.units|default:"No units" }}</div>
           {% endif %}
-          {% for pv in group.items %}
-        <div class="prop-row" style="justify-content:flex-start;gap:8px">
+          {% for cp in group.items %}
+        <div class="prop-row" style="justify-content:flex-start;gap:8px;flex-wrap:wrap">
           <div style="display:flex;justify-content:space-between;align-items:baseline;flex:1;min-width:0;gap:8px">
-            <span class="prop-name">{{ pv.property_type }}{% if pv.tag %} <span style="color:var(--muted);font-size:11px">({{ pv.tag }})</span>{% endif %}</span>
+            <span class="prop-name" title="{{ cp.property_def.description }}">{{ cp.property_def.name }}{% if cp.fixed %} <span class="tag gray" style="font-size:10px" title="Every instance inherits this value; instances cannot override it">fixed</span>{% endif %}</span>
             <span class="prop-value" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              {% if pv.property_type.handler == 'document' or pv.property_type.handler == 'image' or pv.file %}
-                {% if pv.file %}
-                  {% if pv.property_type.handler == 'image' %}
-                    <a href="{{ pv.file.url }}" target="_blank" rel="noopener"><img src="{{ pv.file.url }}" style="max-height:60px;max-width:120px;border-radius:6px;display:block"></a>
-                  {% else %}
-                    <a href="{{ pv.file.url }}" target="_blank" rel="noopener" class="prop-link-trunc" title="{{ pv.file.name|cut:'property_files/' }}">📎 {{ pv.file.name|cut:"property_files/" }}</a>
-                  {% endif %}
-                {% elif pv.value %}
-                  <a href="{{ pv.value }}" target="_blank" rel="noopener" class="prop-link-trunc" title="{{ pv.value }}">{{ pv.value }}</a>
-                {% endif %}
-                {% if pv.units %}<span style="color:var(--muted);font-size:11px">{{ pv.units }}</span>{% endif %}
-              {% elif can_edit_properties %}
-                <form method="post" action="{% url 'component-property-update' component.pk pv.pk %}" style="display:flex;gap:6px;align-items:center;margin:0">
+              {% if can_edit_properties and not cp.fixed or is_catalog_admin and cp.fixed %}
+                <form method="post" action="{% url 'component-property-update' component.pk cp.pk %}"{% if cp.property_def.value_type == 'file' %} enctype="multipart/form-data"{% endif %} style="display:flex;gap:6px;align-items:center;margin:0;flex-wrap:wrap">
                   {% csrf_token %}
-                  <input type="text" name="value" value="{{ pv.value }}" placeholder="value" style="width:90px;padding:4px 7px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;color:var(--text);background:var(--surface)">
-                  <input type="text" name="units" value="{{ pv.units }}" placeholder="units" style="width:55px;padding:4px 7px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;color:var(--text);background:var(--surface)">
-                  <button type="submit" title="Save" style="background:none;border:1px solid var(--border);border-radius:6px;color:var(--accent);cursor:pointer;font-size:12px;padding:4px 8px;font-weight:600">Save</button>
+                  {% if cp.property_def.value_type == 'file' %}
+                    {% include "cdb/_prop_display.html" with d=cp.property_def text=cp.display file=cp.value_file is_image=cp.is_image %}
+                  {% endif %}
+                  {% include "cdb/_prop_input.html" with d=cp.property_def current=cp.input_value %}
+                  {% if cp.fixed %}<input type="hidden" name="reason" value="">{% endif %}
+                  <button type="submit" title="Save" class="prop-save"{% if cp.fixed %} onclick="var r=prompt('Reason for correcting this fixed value (logged):'); if(!r){return false;} this.form.reason.value=r;"{% endif %}>Save</button>
                 </form>
               {% else %}
-                <span>{{ pv.value }}</span>
-                {% if pv.units %}<span style="color:var(--muted);font-size:11px">{{ pv.units }}</span>{% endif %}
+                {% include "cdb/_prop_display.html" with d=cp.property_def text=cp.display file=cp.value_file is_image=cp.is_image %}
               {% endif %}
             </span>
           </div>
-          {% if can_edit_properties %}
-          <form method="post" action="{% url 'component-property-delete' component.pk pv.pk %}"
-                onsubmit="return confirm('Remove this property?{% if pv.file %} The attached file will be deleted too.{% endif %}');"
+          {% if can_edit_properties and not cp.fixed and not cp.n_overrides or is_catalog_admin and can_edit_properties %}
+          <form method="post" action="{% url 'component-property-delete' component.pk cp.pk %}"
+                onsubmit="{% if cp.fixed or cp.n_overrides %}var r=prompt('Reason for removing this property{% if cp.n_overrides %} (it will also delete {{ cp.n_overrides }} instance override(s)){% endif %} (logged):'); if(!r){return false;} this.reason.value=r; return true;{% else %}return confirm('Remove this property?{% if cp.value_file %} The attached file will be deleted too.{% endif %}');{% endif %}"
                 style="margin:0;flex-shrink:0">
             {% csrf_token %}
+            <input type="hidden" name="reason" value="">
             <button type="submit" title="Remove property"
                     style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:2px 4px">✕</button>
           </form>
+          {% endif %}
+          {% if is_catalog_admin %}
+          <details style="flex-basis:100%;font-size:11.5px;color:var(--muted)">
+            <summary style="cursor:pointer">admin</summary>
+            <form method="post" action="{% url 'component-property-fixed' component.pk cp.pk %}" style="display:flex;gap:6px;align-items:center;margin:4px 0 0">
+              {% csrf_token %}
+              <input type="hidden" name="fixed" value="{% if cp.fixed %}0{% else %}1{% endif %}">
+              <input type="text" name="reason" required placeholder="reason (logged)" class="prop-input" style="width:180px">
+              <button type="submit" class="prop-save">{% if cp.fixed %}Make ordinary{% else %}Make fixed{% endif %}</button>
+            </form>
+          </details>
           {% endif %}
         </div>
           {% endfor %}
@@ -280,56 +283,9 @@ dialog.modal::backdrop { background: rgba(20,23,34,.45); }
 </div>
 
 {% if can_edit_properties %}
-<dialog id="add-property-modal" class="modal">
-  <form method="post" action="{% url 'component-detail' component.pk %}" enctype="multipart/form-data">
-    {% csrf_token %}
-    <div class="modal-header"><h2>Add Property</h2></div>
-    <div class="modal-body">
-      {% if form_error %}<div class="modal-error">{{ form_error }}</div>{% endif %}
-      <div class="modal-field">
-        <label for="pv-type">Property Type *</label>
-        <select id="pv-type" name="property_type" required>
-          <option value="">—</option>
-          {% for pt in property_types %}
-          <option value="{{ pt.pk }}" {% if form_data.property_type == pt.pk %}selected{% endif %}>{{ pt.name }}</option>
-          {% endfor %}
-        </select>
-      </div>
-      <div class="modal-field">
-        <label for="pv-tag">Tag</label>
-        <input type="text" id="pv-tag" name="tag" value="{{ form_data.tag|default:'' }}" placeholder="optional label, e.g. Datasheet">
-      </div>
-      <div class="modal-field">
-        <label for="pv-value">Value</label>
-        <input type="text" id="pv-value" name="value" value="{{ form_data.value|default:'' }}" placeholder="text value, or a URL if not uploading a file">
-      </div>
-      <div class="modal-field">
-        <label for="pv-units">Units</label>
-        <input type="text" id="pv-units" name="units" value="{{ form_data.units|default:'' }}">
-      </div>
-      <div class="modal-field">
-        <label for="pv-file">File</label>
-        <input type="file" id="pv-file" name="file">
-        <div style="font-size:11px;color:var(--muted);margin-top:4px">For Document/Image property types — attach a file instead of (or in addition to) a value.</div>
-      </div>
-    </div>
-    <div class="modal-footer">
-      <button type="button" class="btn btn-ghost" onclick="document.getElementById('add-property-modal').close()">Cancel</button>
-      <button type="submit" class="btn btn-primary">Add</button>
-    </div>
-  </form>
-</dialog>
-<script>
-(function () {
-  var dlg = document.getElementById('add-property-modal');
-  dlg.addEventListener('click', function (e) {
-    if (e.target === dlg) dlg.close();
-  });
-  {% if open_modal %}
-  dlg.showModal();
-  {% endif %}
-})();
-</script>
+{% url 'component-detail' component.pk as picker_action %}
+{% url 'component-apply-group' component.pk as picker_group_url %}
+{% include "cdb/_prop_picker.html" with action_url=picker_action group_url=picker_group_url with_fixed=True %}
 {% endif %}
 
 {% if can_add_instance %}

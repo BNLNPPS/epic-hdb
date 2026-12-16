@@ -1,0 +1,54 @@
+{# The "Add Property" dialog: the catalog entries not yet attached, grouped by category, one small form per entry.
+   Context: action_url, available_defs, form_error, with_fixed (offer the "fixed" checkbox),
+            group_url + property_groups (optional "apply a whole group"). #}
+<dialog id="add-property-modal" class="modal" style="max-width:760px;width:94vw">
+  <div class="modal-header"><h2>Add Property</h2></div>
+  <div class="modal-body">
+    {% if form_error %}<div class="modal-error">{{ form_error }}</div>{% endif %}
+    {% if group_url and property_groups %}
+    <form method="post" action="{{ group_url }}" style="display:flex;gap:6px;align-items:center;margin:0 0 10px">
+      {% csrf_token %}
+      <span style="font-size:12.5px;color:var(--muted)">Add a whole group:</span>
+      <select name="group" class="prop-input">
+        {% for g in property_groups %}<option value="{{ g.pk }}">{{ g.name }} ({{ g.n_props }})</option>{% endfor %}
+      </select>
+      <button type="submit" class="prop-save">Apply</button>
+    </form>
+    {% endif %}
+    {% if available_defs %}
+    <input type="search" id="prop-filter" class="prop-input" placeholder="Filter the list…" style="width:100%;margin-bottom:6px">
+    {% for label, defs in available_defs %}
+    <div class="prop-cat">{{ label }}</div>
+    {% for d in defs %}
+    <form method="post" action="{{ action_url }}" enctype="multipart/form-data" class="prop-pick" data-name="{{ d.name|lower }}">
+      {% csrf_token %}
+      <input type="hidden" name="property_def" value="{{ d.pk }}">
+      <span class="prop-pick-name" title="{{ d.description }}">{{ d.name }}</span>
+      {% include "cdb/_prop_input.html" with d=d current=d.default_input %}
+      {% if with_fixed %}<label style="font-size:11.5px;color:var(--muted);white-space:nowrap" title="Every instance inherits this value and cannot change it"><input type="checkbox" name="fixed" value="1"> fixed</label>{% endif %}
+      <button type="submit" class="prop-save">Add</button>
+    </form>
+    {% endfor %}
+    {% endfor %}
+    {% else %}
+    <div class="empty" style="padding:12px 0">Every property in the catalog is already attached. New catalog entries are added by a catalog admin.</div>
+    {% endif %}
+  </div>
+  <div class="modal-footer">
+    <button type="button" class="btn btn-ghost" onclick="document.getElementById('add-property-modal').close()">Close</button>
+  </div>
+</dialog>
+<script>
+(function () {
+  var dlg = document.getElementById('add-property-modal');
+  dlg.addEventListener('click', function (e) { if (e.target === dlg) dlg.close(); });
+  var f = document.getElementById('prop-filter');
+  if (f) f.addEventListener('input', function () {
+    var q = f.value.trim().toLowerCase();
+    dlg.querySelectorAll('.prop-pick').forEach(function (row) {
+      row.style.display = (!q || row.dataset.name.indexOf(q) !== -1) ? '' : 'none';
+    });
+  });
+  {% if open_modal %}dlg.showModal();{% endif %}
+})();
+</script>

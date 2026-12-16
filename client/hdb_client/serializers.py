@@ -21,14 +21,42 @@ def _iso(dt):
     return dt.isoformat() if dt else None
 
 
-def _property_brief(pv) -> dict:
+def _property_value(row):
+    """The value of a property row as plain data (number, bool, ISO date, string; a file shows its name)."""
+    v = row.get_value()
+    if v is None:
+        return None
+    if row._type() == "date":
+        return v.isoformat()
+    if row._type() == "file":
+        return v.name
+    return v
+
+
+def _property_brief(cp) -> dict:
+    """One property line of a Component (ComponentProperty) or a Design (DesignProperty)."""
+    d = cp.property_def
+    out = {
+        "id": str(cp.pk),
+        "property": d.name,
+        "value": _property_value(cp),
+        "unit": d.unit_symbol or None,
+    }
+    if hasattr(cp, "fixed"):
+        out["fixed"] = cp.fixed
+    return out
+
+
+def _effective_property_brief(ep) -> dict:
+    """One property line of an instance: its own value if overridden, else the component's."""
+    d = ep.definition
     return {
-        "id": str(pv.pk),
-        "property_type": pv.property_type.name if pv.property_type_id else None,
-        "tag": pv.tag,
-        "value": pv.value,
-        "units": pv.units,
-        "description": pv.description,
+        "id": str(ep.component_property.pk),
+        "property": d.name,
+        "value": _property_value(ep.row),
+        "unit": d.unit_symbol or None,
+        "fixed": ep.fixed,
+        "overridden": ep.is_overridden,
     }
 
 
@@ -80,7 +108,7 @@ def component_detail(c) -> dict:
             }
             for cs in c.componentsource_set.select_related("source").all()
         ],
-        "properties": [_property_brief(pv) for pv in c.properties.select_related("property_type").all()],
+        "properties": [_property_brief(cp) for cp in c.properties.select_related("property_def__unit").all()],
         "log_entries": [_log_entry_brief(e) for e in c.log_entries.all()],
     }
 
@@ -113,7 +141,7 @@ def instance_detail(i) -> dict:
         "group_writeable": i.group_writeable,
         "created_on": _iso(i.created_on),
         "modified_on": _iso(i.modified_on),
-        "properties": [_property_brief(pv) for pv in i.properties.select_related("property_type").all()],
+        "properties": [_effective_property_brief(ep) for ep in i.effective_properties()],
         "log_entries": [_log_entry_brief(e) for e in i.log_entries.all()],
     }
 

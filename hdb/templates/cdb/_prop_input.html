@@ -1,0 +1,9 @@
+{% load l10n %}{# Input control for one property value. Context: d (PropertyDef), current (the control's pre-filled value). #}
+{% if d.value_type == 'number' %}<input type="number" step="any" name="value" value="{{ current|unlocalize }}" placeholder="value" class="prop-input" style="width:100px"{% if d.min_value is not None %} min="{{ d.min_value|unlocalize }}"{% endif %}{% if d.max_value is not None %} max="{{ d.max_value|unlocalize }}"{% endif %}>{% if d.unit %}<span class="prop-unit">{{ d.unit.symbol }}</span>{% endif %}
+{% elif d.value_type == 'choice' %}<select name="value" class="prop-input"><option value="">—</option>{% for o in d.options %}<option value="{{ o }}"{% if o == current %} selected{% endif %}>{{ o }}</option>{% endfor %}</select>
+{% elif d.value_type == 'boolean' %}<select name="value" class="prop-input"><option value="">—</option><option value="true"{% if current == 'true' %} selected{% endif %}>Yes</option><option value="false"{% if current == 'false' %} selected{% endif %}>No</option></select>
+{% elif d.value_type == 'date' %}<input type="date" name="value" value="{{ current }}" class="prop-input">
+{% elif d.value_type == 'link' %}<input type="url" name="value" value="{{ current }}" placeholder="https://…" class="prop-input" style="width:180px">
+{% elif d.value_type == 'file' %}<input type="file" name="file" class="prop-input" style="width:180px">
+{% else %}<input type="text" name="value" value="{{ current }}" placeholder="value" class="prop-input" style="width:140px">
+{% endif %}

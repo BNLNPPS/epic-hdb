@@ -58,8 +58,9 @@ This database captures three interrelated domains:
 | **Component Inventory** | Physical instances of catalog items, each with a unique tag, tracked to a specific room, cabinet, or shelf at a specific institution. |
 | **Design Library** | Bill-of-Materials groupings: named assemblies of components and sub-assemblies, with hierarchical nesting and installed-instance tracking — plus reusable **Design Templates** for planning an assembly before any of it physically exists. |
 
-A flexible **Properties** system attaches arbitrary typed metadata to any
-domain item. A unified **Log** system records maintenance, inspection, and
+A **Property catalog** (curated by admins) lets operators attach typed,
+unit-aware metadata (weight, dimensions, datasheets, ...) to components,
+inventory items and designs by picking from a list. A unified **Log** system records maintenance, inspection, and
 lifecycle events across all domains.
 
 ---
@@ -259,10 +260,11 @@ per (component, source) pair.
 | `location` | FK → `Location` (where it currently is) |
 | *(OwnedModel)* | Ownership + timestamps |
 
-Each instance inherits all catalog-level properties from its parent
-`Component`, and may additionally carry its own instance-specific properties
-that override the inherited default for the same `(property_type, tag)` pair
-(`ComponentInstance.effective_properties()` merges the two).
+Each instance inherits all properties of its parent `Component` and may
+override the ordinary ones with its own value (`InstanceValue`); properties the
+component marks **fixed** cannot be overridden.
+`ComponentInstance.effective_properties()` merges the two (the override if
+there is one, else the component's value).
 
 ---
 
@@ -553,34 +555,81 @@ file the single source of truth.
 
 ### Cross-Domain: Properties and Logs
 
-**`PropertyValue`** — flexible key/value metadata attachable to any domain
-item. A single table serves all four targets via optional FK columns.
+Properties come from a **global catalog** maintained by catalog admins
+(superusers, or users holding the `hdb.change_propertydef` permission) in the
+Django admin. Operators never invent a property: they pick one from the
+catalog, grouped by category, or apply a whole **property group** (e.g. "DAQ
+Server" brings OS, DB, Power Consumption, ...) in one click.
+
+**`Unit`** — a symbol and the dimension it measures (`mm`/length, `kg`/mass,
+`W`/power, `V`, `nA`, `ps`, `°C`, ...).
+
+> **Unit convention.** There is no unit conversion. A property's unit is fixed
+> when it is defined, and values are entered in that unit (a weight defined in
+> `kg` takes `0.001`, not `1 g` and not `0.001kg`). Keep **one standard unit
+> per dimension** (lengths in `mm`, masses in `kg`, ...) so values of
+> different properties stay comparable; the admin warns when a new definition
+> breaks this. A definition's unit and value type are locked once it is
+> attached anywhere; to change them, create a new definition and retire the
+> old one.
+
+**`PropertyDef`** — one catalog entry.
 
 | Field | Description |
 |-------|-------------|
-| `property_type` | FK → `PropertyType` (predefined, admin-extensible) |
-| `tag` | Optional label for this value |
-| `value` | String value |
-| `file` | Optional uploaded file (for `document`/`image` handler types) |
-| `units` | Optional unit string |
-| `is_dynamic` | True if value varies per instance (e.g. an inspection result) |
-| `component` / `component_instance` / `design` / `design_element` | Target FK — exactly one is set |
+| `name` | Unique, e.g. `Weight`, `Datasheet`, `Dark Current` |
+| `category` | Picker section: physical, documentation, qa, lattice, safety, maintenance, design, status, other |
+| `value_type` | `text`, `number`, `choice`, `boolean`, `date`, `file`, `link` |
+| `unit` | FK → `Unit` (numbers only) |
+| `options` | Allowed values (choice only) |
+| `min_value` / `max_value` | Optional limits (numbers only) |
+| `default_value` | Pre-filled when the property is attached with no value |
+| `retired` | Hidden from the picker; existing values stay |
 
-**`PropertyType`** defines the schema for a property. The `handler` field
-specifies typed behaviour:
+Each document slot is its own entry (Datasheet, Photo, Drawing, Manual, Test
+Report, "Voltage curve", ...) because a component carries **one value per
+property**. Definitions in use cannot be deleted (retire them), and changing
+limits or options is refused if a stored value would no longer be valid.
+**`PropertyGroup`** is a named set of definitions.
 
-| Handler | Behaviour |
-|---------|-----------|
-| `pdmlink` | Integrates with PDMLink engineering drawing system |
-| `component_design` | Links to a component design document |
-| `traveler_template` | Links to an eTraveler inspection template |
-| `traveler_instance` | Links to a filled-out eTraveler form |
-| `document` | Attach any file |
-| `image` | Attach a viewable image (shown in gallery) |
-| `http_link` | Store a URL |
-| `currency` | Numeric value with `#.##` formatting |
-| `boolean` | True/false checkbox |
-| `date` | Date picker |
+Values live in three tables, each with typed columns (a check constraint
+guarantees only the column matching the type is filled):
+
+| Model | Holds | Unique on |
+|-------|-------|-----------|
+| `ComponentProperty` | A component's value, plus `fixed` | (component, definition) |
+| `InstanceValue` | An instance's override of a component property | (instance, component property) |
+| `DesignProperty` | A design's own plain value (no inheritance) | (design, definition) |
+
+**Fixed values.** `fixed` marks a value that belongs to the component itself
+(e.g. the 5 V an IC requires): every instance reads it and cannot override it.
+An operator may set it once, when attaching. Afterwards only a catalog admin
+may correct the value, remove the property or toggle the flag, each with a
+reason that goes to the activity log. A hardware change means a new component
+revision, not a correction.
+
+**Who may do what.** *Operator* = member of the object's owner group, or a
+superuser (the same rule as everywhere else). *Catalog admin* = superuser or
+`hdb.change_propertydef`.
+
+| Action | Operator | Catalog admin |
+|--------|----------|---------------|
+| Create or edit catalog entries (units, definitions, groups) | no | yes |
+| Attach a property or group to a component; edit a non-fixed value | yes | yes |
+| Mark a property fixed at attach time | yes | yes |
+| Correct a fixed value, toggle `fixed`, remove a fixed property or one that instances override | no | yes, with a reason |
+| Set or reset an instance override (non-fixed only) | yes | yes |
+| Set or remove a design property | yes | yes |
+
+Every change is written to the activity log of the object it touched. All
+writes go through `hdb/properties.py`, which the web UI uses; the REST API is
+read-only. `python manage.py check_properties` re-validates every stored value
+against its definition (read-only, non-zero exit on problems) and is worth
+running after a restore or any bulk edit.
+
+REST endpoints: `/api/property-definitions/`, `/api/units/`,
+`/api/property-groups/`; component, instance and design detail include their
+properties (instances show the effective values with `fixed` / `overridden`).
 
 **`LogEntry`** — lifecycle event log, attachable to Component,
 ComponentInstance, or Design.
@@ -647,7 +696,7 @@ The admin interface at `/admin/` provides full CRUD access to every model:
   (`DesignTemplateElement`) and a computed placeholder count.
 - **Design** pages include inline design elements, properties, and logs,
   plus a computed element count.
-- **DesignElement** pages include inline properties and inline installed
+- **DesignElement** pages include inline installed
   instances (`DesignElementInstance`).
 - **User** admin is customized to show institution and group columns, with
   an inline `UserProfile` (institution) editor.
@@ -733,7 +782,10 @@ approximate):
 | Instances | 17 | 3 crystals, 4 SiPMs, 2 AC-LGAD sensors, 5 FCFDv2 readout ASICs, 3 DAQ servers — all in rooms |
 | Design Templates | 4 | BEMC tower; BTOF Stave, Half-Stave, Stavelet (group-owned, no individual owner) |
 | Designs | 1 | BEMC tower (instantiated from its own template, owned by `crafts`) |
-| Property Types | 6 | Weight, Timing Constant, Length, Width, Height, Image |
+| Units | 7 | mm, kg, W, V, nA, ps, °C |
+| Property definitions | 19 | Weight, Length, Width, Height (mm), Timing Constant, Dark Current, Gain, DAQ fields (OS, DB, Power Consumption, Dual Power, Manufacture Date), document slots (Datasheet, Photo, Drawing, Manual, Test Report), ... |
+| Property groups | 4 | Mechanical, Documentation, Sensor, DAQ Server |
+| Property values | 14 + 3 | Crystal/SiPM size and weight and photos, the DAQ server group (Dual Power fixed), plus 3 instance overrides (one crystal's weight, one server's power and date) |
 | Sources | 0 | — |
 
 Every account's initial password matches its username (e.g. `crafts`/`crafts`),
@@ -761,8 +813,8 @@ Group ──► TechnicalSystem ──► Component ──► ComponentInstance
                                    │                │
                                    ├─► ComponentSource ──► Source
                                    │
-                                   ├─► PropertyValue  (FK: component)
-                                   ├─► PropertyValue  (FK: component_instance)
+                                   ├─► ComponentProperty ──► PropertyDef ──► Unit
+                                   │         └─► InstanceValue (FK: component_instance)
                                    ├─► LogEntry        (FK: component)
                                    └─► LogEntry        (FK: component_instance)
 
@@ -778,7 +830,7 @@ DesignTemplate ──► DesignTemplateElement ──┬─► Component        
       │             │
       │             └─► DesignElementInstance ──► ComponentInstance
       │
-      ├─► PropertyValue  (FK: design)          ├─► PropertyValue  (FK: design_element)
+      ├─► DesignProperty ──► PropertyDef
       └─► LogEntry        (FK: design)
 
 UserProfile ──► User, Institution
@@ -799,10 +851,12 @@ and URL. Every `Location` has a mandatory FK to an `Institution`, enabling
 `location__institution__abbreviation=...`-style queries across the whole
 inventory.
 
-**Single `PropertyValue` table** — four nullable FK columns (`component`,
-`component_instance`, `design`, `design_element`) let one table serve all
-domains with no duplication of schema, matching the CDB's philosophy that
-any object can carry any property.
+**Admin-curated property catalog** — operators choose from a global list of
+typed, unit-aware definitions instead of defining properties themselves. This
+keeps names and units consistent across the whole database and makes
+"which components have a dark current" a query that works. See
+[Cross-Domain: Properties and Logs](#cross-domain-properties-and-logs) for the
+rules (units, fixed values, permissions).
 
 **`DesignElement` / `DesignTemplateElement` dual-target pattern** — each
 element sets either `component` (leaf) or `child_design`/`child_template`

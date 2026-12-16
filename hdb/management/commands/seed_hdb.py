@@ -30,9 +30,11 @@ from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
 from hdb.models import (
     Institution, Location, TechnicalSystem, Component, ComponentInstance,
-    UserProfile, PropertyType, PropertyValue, Design, DesignElement,
-    DesignTemplate, LogEntry,
+    UserProfile, ComponentProperty, InstanceValue, PropertyDef, PropertyGroup,
+    Design, DesignElement, DesignTemplate, LogEntry,
 )
+from hdb import properties as props
+from hdb.catalog_seed import seed_catalog
 
 # DesignTemplates are seeded from the tracked YAML files under data/,
 # below ("DesignTemplate(s): loaded from..."), not built up here
@@ -245,118 +247,73 @@ class Command(BaseCommand):
             mkinst(f"DAQ-SERVER-{i:03d}", daq_server, bnl_server_room,
                    arkhipkin, "DAQ", f"DAQSRV-{i:04d}")
 
-        # Property types + a couple of example values, to demonstrate
-        # component -> instance property inheritance (and overriding).
-        weight_pt, _ = PropertyType.objects.get_or_create(
-            name="Weight", defaults={"category": "physical", "default_units": "kg"},
-        )
-        timing_constant_pt, _ = PropertyType.objects.get_or_create(
-            name="Timing Constant", defaults={"category": "physical", "default_units": "ps"},
-        )
-        length_pt, _ = PropertyType.objects.get_or_create(
-            name="Length", defaults={"category": "physical", "default_units": "cm"},
-        )
-        width_pt, _ = PropertyType.objects.get_or_create(
-            name="Width", defaults={"category": "physical", "default_units": "cm"},
-        )
-        height_pt, _ = PropertyType.objects.get_or_create(
-            name="Height", defaults={"category": "physical", "default_units": "cm"},
-        )
-        image_pt, _ = PropertyType.objects.get_or_create(
-            name="Image", defaults={"category": "documentation", "handler": "image"},
-        )
+        # Property catalog (units, definitions, groups), then example values
+        # that demonstrate component -> instance inheritance, overriding and
+        # a fixed property. Everything goes through hdb.properties (the same
+        # write path as the web UI), acting as the seed's "admin" user.
+        seed_catalog(created_by=admin)
+        pdef = {d.name: d for d in PropertyDef.objects.select_related("unit")}
 
-        # Component-level defaults: every instance of the crystal inherits
-        # these unless it overrides the same (property_type, tag) pair.
-        PropertyValue.objects.get_or_create(
-            component=crystal, property_type=weight_pt, tag="",
-            defaults={"value": "0.45", "units": "kg"},
-        )
-        PropertyValue.objects.get_or_create(
-            component=crystal, property_type=length_pt, tag="",
-            defaults={"value": "20", "units": "cm"},
-        )
-        PropertyValue.objects.get_or_create(
-            component=crystal, property_type=width_pt, tag="",
-            defaults={"value": "2", "units": "cm"},
-        )
+        def ensure_value(comp, name, raw, fixed=False):
+            """Attach a property to a component with this value, or correct
+            the value if it is attached with a different one (idempotent)."""
+            cp = ComponentProperty.objects.filter(component=comp, property_def=pdef[name]).first()
+            if cp is None:
+                props.attach_property(comp, pdef[name], admin, raw=raw, fixed=fixed)
+            elif cp.display() != str(raw) and not (pdef[name].value_type == "number"
+                                                     and cp.value_number == float(raw)):
+                props.set_component_value(cp, admin, raw=raw, reason="seed")
 
-        # Component-level default: Hamamatsu SiPM weight. Uses the
-        # get_or_create + conditional-update pattern (not plain
-        # get_or_create with defaults=) so that if a Weight row already
-        # exists for this component -- e.g. entered manually through the
-        # web UI before this seed code existed -- re-running the seed
-        # still forces it to the correct 2.1 g rather than leaving a
-        # stale value in place.
-        pm_weight_pv, pm_weight_created = PropertyValue.objects.get_or_create(
-            component=pm, property_type=weight_pt, tag="",
-            defaults={"value": "2.1", "units": "g"},
-        )
-        if not pm_weight_created and (pm_weight_pv.value != "2.1" or pm_weight_pv.units != "g"):
-            pm_weight_pv.value = "2.1"
-            pm_weight_pv.units = "g"
-            pm_weight_pv.save()
+        def ensure_photo(comp, filename):
+            """Attach a reference photo once (a re-seed must not pile up
+            renamed copies of the file)."""
+            cp = ComponentProperty.objects.filter(component=comp, property_def=pdef["Photo"]).first()
+            if cp is not None and cp.value_file:
+                return
+            path = os.path.join(settings.BASE_DIR, "assets", "images", filename)
+            if not os.path.exists(path):
+                return
+            with open(path, "rb") as f:
+                if cp is None:
+                    props.attach_property(comp, pdef["Photo"], admin, file=File(f, name=filename))
+                else:
+                    props.set_component_value(cp, admin, file=File(f, name=filename))
 
-        # Component-level defaults: Hamamatsu SiPM length and width.
-        # Same conditional-update pattern as the weight above, so a
-        # pre-existing manually-entered value gets corrected on re-seed
-        # instead of silently surviving.
-        pm_length_pv, pm_length_created = PropertyValue.objects.get_or_create(
-            component=pm, property_type=length_pt, tag="",
-            defaults={"value": "3", "units": "mm"},
-        )
-        if not pm_length_created and (pm_length_pv.value != "3" or pm_length_pv.units != "mm"):
-            pm_length_pv.value = "3"
-            pm_length_pv.units = "mm"
-            pm_length_pv.save()
+        # Crystal: size in mm, mass in kg (the catalog's one unit per dimension).
+        ensure_value(crystal, "Weight", "0.45")
+        ensure_value(crystal, "Length", "200")
+        ensure_value(crystal, "Width",  "20")
+        ensure_value(crystal, "Height", "20")
+        ensure_photo(crystal, "PbWO4_crystal.jpg")
 
-        pm_width_pv, pm_width_created = PropertyValue.objects.get_or_create(
-            component=pm, property_type=width_pt, tag="",
-            defaults={"value": "3", "units": "mm"},
-        )
-        if not pm_width_created and (pm_width_pv.value != "3" or pm_width_pv.units != "mm"):
-            pm_width_pv.value = "3"
-            pm_width_pv.units = "mm"
-            pm_width_pv.save()
+        # Hamamatsu SiPM: 2.1 g, 3 x 3 mm.
+        ensure_value(pm, "Weight", "0.0021")
+        ensure_value(pm, "Length", "3")
+        ensure_value(pm, "Width",  "3")
+        ensure_photo(pm, "HamamatsuS14160-3010PS.jpg")
 
-        PropertyValue.objects.get_or_create(
-            component=crystal, property_type=height_pt, tag="",
-            defaults={"value": "2", "units": "cm"},
-        )
-
-        # Attach the crystal's reference photo as an Image-type property.
-        # Only assign the file the first time (or if it's missing) --
-        # FileField.save() renames on every call to avoid clobbering an
-        # existing file, so calling it unconditionally on every idempotent
-        # re-seed would pile up "PbWO4_crystal_<hash>.jpg" duplicates.
-        image_pv, _ = PropertyValue.objects.get_or_create(
-            component=crystal, property_type=image_pt, tag="",
-        )
-        if not image_pv.file:
-            photo_path = os.path.join(settings.BASE_DIR, "assets", "images", "PbWO4_crystal.jpg")
-            if os.path.exists(photo_path):
-                with open(photo_path, "rb") as f:
-                    image_pv.file.save("PbWO4_crystal.jpg", File(f), save=True)
-
-        # Attach the Hamamatsu SiPM's reference photo as an Image-type
-        # property, same idempotent-attach pattern as the crystal's photo
-        # above.
-        pm_image_pv, _ = PropertyValue.objects.get_or_create(
-            component=pm, property_type=image_pt, tag="",
-        )
-        if not pm_image_pv.file:
-            pm_photo_path = os.path.join(settings.BASE_DIR, "assets", "images", "HamamatsuS14160-3010PS.jpg")
-            if os.path.exists(pm_photo_path):
-                with open(pm_photo_path, "rb") as f:
-                    pm_image_pv.file.save("HamamatsuS14160-3010PS.jpg", File(f), save=True)
-
-        # One instance overrides the inherited Weight -- this particular
-        # crystal was measured slightly lighter than the catalog default.
+        # One crystal was measured slightly lighter than the component's value:
+        # an instance override (the other instances still inherit 0.45 kg).
         if crystal_instances:
-            PropertyValue.objects.get_or_create(
-                component_instance=crystal_instances[0], property_type=weight_pt, tag="",
-                defaults={"value": "0.44", "units": "kg"},
-            )
+            cp = ComponentProperty.objects.get(component=crystal, property_def=pdef["Weight"])
+            if not InstanceValue.objects.filter(instance=crystal_instances[0], component_property=cp).exists():
+                props.set_instance_value(crystal_instances[0], cp, admin, raw="0.44")
+
+        # DAQ servers: the "DAQ Server" group brings OS, DB, Power Consumption,
+        # Dual Power and Manufacture Date, with the catalog defaults pre-filled.
+        # Dual power is a property of the server model, so it is fixed;
+        # the manufacture date and the measured power differ per server.
+        daq_group = PropertyGroup.objects.get(name="DAQ Server")
+        props.attach_group(daq_server, daq_group, admin)
+        dual = ComponentProperty.objects.get(component=daq_server, property_def=pdef["Dual Power"])
+        if not dual.fixed:
+            props.set_fixed(dual, True, admin, "seed: a property of the server model")
+        first_server = daq_server.instances.order_by("tag").first()
+        if first_server is not None:
+            for name, raw in (("Power Consumption", "1750"), ("Manufacture Date", "2024-03-15")):
+                cp = ComponentProperty.objects.get(component=daq_server, property_def=pdef[name])
+                if not InstanceValue.objects.filter(instance=first_server, component_property=cp).exists():
+                    props.set_instance_value(first_server, cp, admin, raw=raw)
 
         # DesignTemplate(s): loaded from the tracked YAML files under data/,
         # not built up here field-by-field -- see the sys.path/import note

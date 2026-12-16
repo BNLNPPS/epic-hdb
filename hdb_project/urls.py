@@ -30,7 +30,9 @@ try:
         path("api/designs/",                             views.DesignListView.as_view(),   name="design-list-api"),
         path("api/designs/<str:pk>/",                    views.DesignDetailView.as_view(), name="design-detail-api"),
         path("api/designs/<str:pk>/bom/",                views.DesignBOMView.as_view(),    name="design-bom"),
-        path("api/property-types/",                      views.PropertyTypeListView.as_view(), name="propertytype-list"),
+        path("api/property-definitions/",                views.PropertyDefListView.as_view(),   name="propertydef-list"),
+        path("api/units/",                               views.UnitListView.as_view(),          name="unit-list"),
+        path("api/property-groups/",                     views.PropertyGroupListView.as_view(), name="propertygroup-list"),
         path("api/logs/",                                views.LogListView.as_view(),          name="log-list-api"),
     ]
 except ImportError:

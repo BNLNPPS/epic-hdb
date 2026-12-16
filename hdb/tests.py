@@ -15,7 +15,7 @@ from django.urls import reverse
 from .models import (
     DesignTemplate, DesignTemplateElement,
     Component, ComponentInstance, Design, DesignElement, DesignElementInstance,
-    Institution, Location, PropertyType, PropertyValue, TechnicalSystem,
+    Institution, Location, TechnicalSystem,
 )
 
 
@@ -182,21 +182,6 @@ class DesignDeletion(Base):
         self.client.post(reverse("design-delete", args=[parent.pk]))
         names = set(Design.objects.values_list("name", flat=True))
         self.assertEqual(names, {"Shared", "Other"})
-
-
-class PropertyDuplicates(Base):
-    def test_override_survives_duplicate_rows(self):
-        pt = PropertyType.objects.create(name="Weight")
-        base = PropertyValue.objects.create(component=self.comp, property_type=pt,
-                                            tag="w", value="1")
-        i = self.instance()
-        PropertyValue.objects.create(component_instance=i, property_type=pt, tag="w", value="2")
-        PropertyValue.objects.create(component_instance=i, property_type=pt, tag="w", value="3")
-        r = self.client.post(
-            reverse("inventory-property-update", args=[i.pk, base.pk]), {"value": "9"})
-        self.assertEqual(r.status_code, 302)
-        self.assertEqual(
-            PropertyValue.objects.filter(component_instance=i, tag="w", value="9").count(), 1)
 
 
 class TechnicalSystemSync(Base):

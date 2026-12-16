@@ -1,9 +1,10 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.db import transaction
 from django.contrib.auth.admin import UserAdmin
 from django.contrib.auth.models import User
 from .models import (
-    Institution, Location, PropertyType, PropertyValue, LogEntry,
+    Institution, Location, LogEntry,
+    Unit, PropertyDef, PropertyGroup, ComponentProperty, InstanceValue, DesignProperty,
     TechnicalSystem, Source,
     Component, ComponentSource,
     ComponentInstance,
@@ -14,21 +15,51 @@ from .models import (
 
 # ── Inlines ──────────────────────────────────────────────────────────────────
 
-class PropertyValueComponentInline(admin.TabularInline):
-    model = PropertyValue; fk_name = "component"; extra = 0
-    fields = ("property_type", "tag", "value", "units", "is_dynamic")
+class ReadOnlyInline(admin.TabularInline):
+    """Property values are written through hdb.properties (permission checks,
+    validation of fixed values, audit log), never through the admin, so the
+    admin only shows them."""
+    extra = 0
+    can_delete = False
 
-class PropertyValueInstanceInline(admin.TabularInline):
-    model = PropertyValue; fk_name = "component_instance"; extra = 0
-    fields = ("property_type", "tag", "value", "units", "is_dynamic")
+    def has_add_permission(self, request, obj=None):
+        return False
 
-class PropertyValueDesignInline(admin.TabularInline):
-    model = PropertyValue; fk_name = "design"; extra = 0
-    fields = ("property_type", "tag", "value", "units", "is_dynamic")
+    def has_change_permission(self, request, obj=None):
+        return False
 
-class PropertyValueElementInline(admin.TabularInline):
-    model = PropertyValue; fk_name = "design_element"; extra = 0
-    fields = ("property_type", "tag", "value", "units", "is_dynamic")
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+class ComponentPropertyInline(ReadOnlyInline):
+    model = ComponentProperty
+    fields = ("property_def", "fixed", "shown_value")
+    readonly_fields = fields
+
+    @admin.display(description="Value")
+    def shown_value(self, obj):
+        return obj.display()
+
+
+class InstanceValueInline(ReadOnlyInline):
+    model = InstanceValue
+    fields = ("component_property", "shown_value")
+    readonly_fields = fields
+
+    @admin.display(description="Override")
+    def shown_value(self, obj):
+        return obj.display()
+
+
+class DesignPropertyInline(ReadOnlyInline):
+    model = DesignProperty
+    fields = ("property_def", "shown_value")
+    readonly_fields = fields
+
+    @admin.display(description="Value")
+    def shown_value(self, obj):
+        return obj.display()
 
 class LogComponentInline(admin.TabularInline):
     model = LogEntry; fk_name = "component"; extra = 0
@@ -80,11 +111,56 @@ class LocationAdmin(admin.ModelAdmin):
     list_filter   = ("location_type", "institution")
     search_fields = ("name",)
 
-@admin.register(PropertyType)
-class PropertyTypeAdmin(admin.ModelAdmin):
-    list_display = ("pk", "name", "category", "handler", "default_units")
-    list_filter  = ("category", "handler")
-    search_fields = ("name",)
+@admin.register(Unit)
+class UnitAdmin(admin.ModelAdmin):
+    list_display  = ("symbol", "dimension", "description")
+    list_filter   = ("dimension",)
+    search_fields = ("symbol", "dimension")
+
+
+@admin.register(PropertyDef)
+class PropertyDefAdmin(admin.ModelAdmin):
+    """The property catalog. Only catalog admins (superusers, or members of a
+    group granted the hdb.*propertydef permissions) can reach this page."""
+    list_display  = ("name", "value_type", "unit", "category", "retired", "created_by")
+    list_filter   = ("value_type", "category", "retired", "unit")
+    search_fields = ("name", "description")
+    fields = ("name", "category", "description", "value_type", "unit", "options",
+              "min_value", "max_value", "default_value", "retired", "created_by", "created_on")
+    readonly_fields = ("created_by", "created_on")
+
+    def get_readonly_fields(self, request, obj=None):
+        ro = list(super().get_readonly_fields(request, obj))
+        if obj is not None and obj.is_attached():
+            ro += ["value_type", "unit"]   # locked once the property is in use
+        return ro
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            obj.created_by = request.user
+        super().save_model(request, obj, form, change)
+        if obj.unit_id and obj.unit.dimension:
+            clash = (PropertyDef.objects
+                     .filter(unit__dimension=obj.unit.dimension).exclude(unit=obj.unit)
+                     .exclude(pk=obj.pk).select_related("unit")[:3])
+            if clash:
+                others = ", ".join(f"{p.name} ({p.unit.symbol})" for p in clash)
+                messages.warning(
+                    request,
+                    f"{obj.name} is measured in {obj.unit.symbol}, but other {obj.unit.dimension} "
+                    f"properties use a different unit: {others}. Their values cannot be compared.")
+
+
+@admin.register(PropertyGroup)
+class PropertyGroupAdmin(admin.ModelAdmin):
+    list_display      = ("name", "description")
+    filter_horizontal = ("properties",)
+    readonly_fields   = ("created_by", "created_on")
+
+    def save_model(self, request, obj, form, change):
+        if not change:
+            obj.created_by = request.user
+        super().save_model(request, obj, form, change)
 
 @admin.register(TechnicalSystem)
 class TechnicalSystemAdmin(admin.ModelAdmin):
@@ -133,7 +209,7 @@ class ComponentAdmin(GroupChangeLogMixin, admin.ModelAdmin):
     list_editable   = ("owner_group",)
     search_fields   = ("name", "alternate_name", "model_number", "description")
     readonly_fields = ("pk", "created_on", "modified_on")
-    inlines         = [ComponentSourceInline, PropertyValueComponentInline, ComponentInstanceInline, LogComponentInline]
+    inlines         = [ComponentSourceInline, ComponentPropertyInline, ComponentInstanceInline, LogComponentInline]
     fieldsets = (
         ("Identity",   {"fields": ("pk", "name", "alternate_name", "model_number", "description", "project", "technical_system", "owner_group")}),
         ("Ownership",  {"fields": ("owner_user", "group_writeable", "created_by", "created_on", "modified_by", "modified_on"), "classes": ("collapse",)}),
@@ -154,7 +230,7 @@ class ComponentInstanceAdmin(GroupChangeLogMixin, admin.ModelAdmin):
     list_editable   = ("owner_group",)
     search_fields   = ("tag", "serial_number", "component__name")
     readonly_fields = ("pk", "created_on", "modified_on")
-    inlines         = [PropertyValueInstanceInline, LogInstanceInline]
+    inlines         = [InstanceValueInline, LogInstanceInline]
     fieldsets = (
         ("Identification", {"fields": ("pk", "tag", "serial_number", "component", "owner_group")}),
         ("Location",       {"fields": ("location", "description")}),
@@ -222,7 +298,7 @@ class DesignAdmin(admin.ModelAdmin):
     list_filter     = ("project", "owner_group")
     search_fields   = ("name", "description")
     readonly_fields = ("pk", "created_on", "modified_on")
-    inlines         = [DesignElementInline, PropertyValueDesignInline, LogDesignInline]
+    inlines         = [DesignElementInline, DesignPropertyInline, LogDesignInline]
     fieldsets = (
         ("Identity",  {"fields": ("pk", "name", "description", "project")}),
         ("Ownership", {"fields": ("owner_user", "owner_group", "group_writeable", "created_by", "created_on", "modified_by", "modified_on"), "classes": ("collapse",)}),
@@ -237,7 +313,7 @@ class DesignElementAdmin(admin.ModelAdmin):
     list_display  = ("pk", "element_name", "design", "element_type_display", "component", "child_design", "quantity")
     list_filter   = ("design",)
     search_fields = ("element_name", "design__name", "component__name")
-    inlines       = [PropertyValueElementInline, DesignElementInstanceInline]
+    inlines       = [DesignElementInstanceInline]
 
     @admin.display(description="Type")
     def element_type_display(self, obj):
@@ -255,12 +331,6 @@ class LogEntryAdmin(admin.ModelAdmin):
     @admin.display(description="Entry")
     def short_entry(self, obj):
         return obj.entry[:80]
-
-@admin.register(PropertyValue)
-class PropertyValueAdmin(admin.ModelAdmin):
-    list_display = ("pk", "property_type", "tag", "value", "units", "component", "component_instance", "design")
-    list_filter  = ("property_type__category", "is_dynamic")
-    search_fields = ("tag", "value", "property_type__name")
 
 # ── User admin ────────────────────────────────────────────────────────────────
 

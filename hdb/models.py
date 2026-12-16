@@ -1,14 +1,20 @@
 """
 Hardware Database (HDB) models.
 Three primary domains: Component Catalog, Component Inventory, Design.
-Supporting: Institution, Location, Ownership, Properties, Logs.
+Supporting: Institution, Location, Ownership, Property catalog and values, Logs.
 Groups use Django's built-in auth.Group.
 """
 
+import datetime
 import hashlib
+import math
 import uuid
+from decimal import Decimal
 from django.core.exceptions import ValidationError
+from django.core.validators import URLValidator
 from django.db import models
+from django.db.models.signals import post_delete
+from django.dispatch import receiver
 from django.contrib.auth.models import User, Group
 from django.utils import timezone
 
@@ -191,22 +197,99 @@ class Location(models.Model):
         ordering = ["name"]
 
 
-class PropertyType(models.Model):
-    """Predefined property types (extensible by admins)."""
+# ---------------------------------------------------------------------------
+# Property catalog: units, property definitions, groups
+#
+# The catalog is curated by admins (Django admin, "catalog admin" model
+# permissions). Operators never create catalog entries; they attach existing
+# ones to components, instances and designs (see ComponentProperty,
+# InstanceValue, DesignProperty below).
+# ---------------------------------------------------------------------------
+
+VALUE_TEXT, VALUE_NUMBER, VALUE_CHOICE, VALUE_BOOLEAN, VALUE_DATE, VALUE_FILE, VALUE_LINK = (
+    "text", "number", "choice", "boolean", "date", "file", "link")
+
+VALUE_TYPE_CHOICES = [
+    (VALUE_TEXT,    "Text"),
+    (VALUE_NUMBER,  "Number"),
+    (VALUE_CHOICE,  "Choice"),
+    (VALUE_BOOLEAN, "Yes / No"),
+    (VALUE_DATE,    "Date"),
+    (VALUE_FILE,    "File"),
+    (VALUE_LINK,    "Link (URL)"),
+]
+
+# Value types that keep their value in the text column.
+TEXT_LIKE_TYPES = (VALUE_TEXT, VALUE_CHOICE, VALUE_LINK)
+
+# Which typed column holds the value of each value type.
+VALUE_COLUMN = {
+    VALUE_TEXT:    "value_text",
+    VALUE_CHOICE:  "value_text",
+    VALUE_LINK:    "value_text",
+    VALUE_NUMBER:  "value_number",
+    VALUE_BOOLEAN: "value_bool",
+    VALUE_DATE:    "value_date",
+    VALUE_FILE:    "value_file",
+}
+
+
+def format_number(x):
+    """Plain decimal text for a float: 2000.0 -> '2000', 0.45 -> '0.45',
+    1e6 -> '1000000' (never scientific notation)."""
+    if x is None:
+        return ""
+    text = format(Decimal(repr(float(x))).normalize(), "f")
+    return "0" if text in ("-0", "") else text
+
+
+class Unit(models.Model):
+    """A measurement unit, picked from a controlled list when a numeric
+    property is defined. Values are always entered in the property's unit;
+    there is no conversion. `dimension` (length, mass, ...) only groups units
+    so that the admin can be warned when two properties of the same dimension
+    use different units (their values would not be comparable)."""
+    id          = models.CharField(max_length=36, primary_key=True, editable=False)
+    symbol      = models.CharField(max_length=16, unique=True)
+    dimension   = models.CharField(max_length=32, blank=True)
+    description = models.CharField(max_length=128, blank=True)
+
+    def clean(self):
+        super().clean()
+        self.symbol = (self.symbol or "").strip()
+        if not self.symbol:
+            raise ValidationError({"symbol": "A unit needs a symbol."})
+        if not self._state.adding:
+            old = type(self).objects.filter(pk=self.pk).first()
+            if old and (old.symbol != self.symbol or old.dimension != self.dimension) \
+                    and self.propertydef_set.exists():
+                raise ValidationError(
+                    f"Unit {old.symbol!r} is used by property definitions; its symbol and "
+                    f"dimension are locked. Create a new unit instead.")
+
+    def save(self, *args, **kwargs):
+        if not self.id:
+            self.id = str(uuid.uuid4())
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.symbol
+
+    class Meta:
+        ordering = ["dimension", "symbol"]
+
+
+class PropertyDef(models.Model):
+    """One entry of the property catalog ("Weight", "OS", "Datasheet").
+
+    The value type and the unit are locked as soon as the definition is
+    attached to anything, so a stored number can never silently change its
+    meaning. Choice options and numeric limits may change only if every
+    stored value still satisfies the new definition (checked on save).
+    A definition that is attached anywhere cannot be deleted (the FKs are
+    PROTECT); `retired` hides it from the picker instead."""
     id = models.CharField(max_length=36, primary_key=True, editable=False)
-    HANDLER_CHOICES = [
-        ("",                  "None"),
-        ("pdmlink",           "PDMLink"),
-        ("component_design",  "Component Design"),
-        ("traveler_template", "Traveler Template"),
-        ("traveler_instance", "Traveler Instance"),
-        ("document",          "Document"),
-        ("image",             "Image"),
-        ("http_link",         "HTTP Link"),
-        ("currency",          "Currency"),
-        ("boolean",           "Boolean"),
-        ("date",              "Date"),
-    ]
     CATEGORY_CHOICES = [
         ("physical",       "Physical"),
         ("documentation",  "Documentation"),
@@ -220,14 +303,242 @@ class PropertyType(models.Model):
     ]
     name          = models.CharField(max_length=128, unique=True)
     category      = models.CharField(max_length=32, choices=CATEGORY_CHOICES, default="other")
-    handler       = models.CharField(max_length=32, choices=HANDLER_CHOICES, blank=True, default="")
     description   = models.TextField(blank=True)
-    default_units = models.CharField(max_length=64, blank=True)
-    default_value = models.CharField(max_length=256, blank=True)
+    value_type    = models.CharField(max_length=16, choices=VALUE_TYPE_CHOICES, default=VALUE_TEXT)
+    unit          = models.ForeignKey(Unit, null=True, blank=True, on_delete=models.PROTECT)
+    options       = models.JSONField(default=list, blank=True,
+                                     help_text="Allowed values, for Choice properties only (a JSON list of strings).")
+    min_value     = models.FloatField(null=True, blank=True)
+    max_value     = models.FloatField(null=True, blank=True)
+    default_value = models.CharField(max_length=256, blank=True,
+                                     help_text="Pre-filled when the property is attached to a component; "
+                                               "an ordinary value afterwards.")
+    retired       = models.BooleanField(default=False,
+                                        help_text="Hidden from the picker; existing values are kept.")
+    created_by    = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    created_on    = models.DateTimeField(default=timezone.now, editable=False)
+    modified_on   = models.DateTimeField(auto_now=True)
+
+    # -- type helpers -------------------------------------------------------
+
+    @property
+    def value_column(self):
+        return VALUE_COLUMN[self.value_type]
+
+    @property
+    def unit_symbol(self):
+        return self.unit.symbol if self.unit_id else ""
+
+    def coerce(self, raw):
+        """Turn user/API input into a python value of this definition's type.
+        Returns None for blank input. Raises ValidationError for input that is
+        not a valid value of the type (it does not check limits; see
+        validate_value). Values are always expressed in this definition's
+        unit, so '0.001kg' is not a number and is rejected."""
+        if raw is None:
+            return None
+        vt = self.value_type
+        if vt == VALUE_FILE:
+            raise ValidationError(f"{self.name} takes an uploaded file, not text.")
+        if vt == VALUE_BOOLEAN:
+            if isinstance(raw, bool):
+                return raw
+            s = str(raw).strip().lower()
+            if s == "":
+                return None
+            if s in ("1", "true", "yes", "y", "on"):
+                return True
+            if s in ("0", "false", "no", "n", "off"):
+                return False
+            raise ValidationError(f"{self.name}: enter yes or no.")
+        if vt == VALUE_DATE and isinstance(raw, datetime.date):
+            return raw
+        s = str(raw).strip()
+        if s == "":
+            return None
+        if vt == VALUE_NUMBER:
+            try:
+                x = float(s)
+            except ValueError:
+                hint = f" (in {self.unit_symbol}; do not type the unit)" if self.unit_id else ""
+                raise ValidationError(f"{self.name}: {s!r} is not a number{hint}.")
+            if not math.isfinite(x):
+                raise ValidationError(f"{self.name}: {s!r} is not a finite number.")
+            return x
+        if vt == VALUE_DATE:
+            try:
+                return datetime.date.fromisoformat(s)
+            except ValueError:
+                raise ValidationError(f"{self.name}: {s!r} is not a valid date (use YYYY-MM-DD).")
+        return s
+
+    @property
+    def default_input(self):
+        """default_value as a form control expects it."""
+        if not self.default_value or self.value_type == VALUE_FILE:
+            return ""
+        try:
+            v = self.coerce(self.default_value)
+        except ValidationError:
+            return ""
+        if v is None:
+            return ""
+        if self.value_type == VALUE_BOOLEAN:
+            return "true" if v else "false"
+        if self.value_type == VALUE_NUMBER:
+            return format_number(v)
+        if self.value_type == VALUE_DATE:
+            return v.isoformat()
+        return str(v)
+
+    def validate_value(self, v):
+        """Check a python value against this definition (type, limits,
+        options). Raises ValidationError."""
+        if v is None:
+            return
+        vt = self.value_type
+        unit = f" {self.unit_symbol}" if self.unit_id else ""
+        if vt == VALUE_NUMBER:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ValidationError(f"{self.name}: not a finite number.")
+            if self.min_value is not None and v < self.min_value:
+                raise ValidationError(f"{self.name} must be at least {format_number(self.min_value)}{unit}.")
+            if self.max_value is not None and v > self.max_value:
+                raise ValidationError(f"{self.name} must be at most {format_number(self.max_value)}{unit}.")
+        elif vt == VALUE_CHOICE:
+            if v not in (self.options or []):
+                raise ValidationError(
+                    f"{self.name}: {v!r} is not one of {', '.join(self.options or [])}.")
+        elif vt == VALUE_BOOLEAN:
+            if not isinstance(v, bool):
+                raise ValidationError(f"{self.name}: enter yes or no.")
+        elif vt == VALUE_DATE:
+            if not isinstance(v, datetime.date):
+                raise ValidationError(f"{self.name}: not a date.")
+        elif vt == VALUE_LINK:
+            try:
+                URLValidator(schemes=["http", "https"])(v)
+            except ValidationError:
+                raise ValidationError(f"{self.name}: {v!r} is not a valid http(s) URL.")
+
+    # -- validation and locking ---------------------------------------------
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        vt = self.value_type
+        if vt != VALUE_NUMBER:
+            if self.unit_id:
+                errors["unit"] = "Only Number properties have a unit."
+            if self.min_value is not None or self.max_value is not None:
+                errors["min_value"] = "Only Number properties have limits."
+        if (self.min_value is not None and self.max_value is not None
+                and self.min_value > self.max_value):
+            errors["max_value"] = "The maximum is below the minimum."
+        opts = self.options if self.options is not None else []
+        if vt == VALUE_CHOICE:
+            if (not isinstance(opts, list) or not opts
+                    or any(not isinstance(o, str) or not o.strip() for o in opts)
+                    or len(set(opts)) != len(opts)):
+                errors["options"] = "A Choice property needs a list of distinct, non-empty options."
+        elif opts:
+            errors["options"] = "Only Choice properties have options."
+        if self.default_value and not errors:
+            if vt == VALUE_FILE:
+                errors["default_value"] = "A File property cannot have a default."
+            else:
+                try:
+                    self.validate_value(self.coerce(self.default_value))
+                except ValidationError as e:
+                    errors["default_value"] = e.messages
+        if errors:
+            raise ValidationError(errors)
+        self._check_locks()
+
+    def is_attached(self):
+        return (ComponentProperty.objects.filter(property_def=self).exists()
+                or DesignProperty.objects.filter(property_def=self).exists())
+
+    def _stored_values(self):
+        """Every stored (row, python value) for this definition."""
+        rows = [
+            *ComponentProperty.objects.filter(property_def=self),
+            *InstanceValue.objects.filter(component_property__property_def=self),
+            *DesignProperty.objects.filter(property_def=self),
+        ]
+        return [(r, r.get_value()) for r in rows]
+
+    def _check_locks(self):
+        """A definition that is attached to anything keeps its value type and
+        unit; limits and options may change only if every stored value still
+        satisfies the new definition."""
+        if self._state.adding:
+            return
+        old = type(self).objects.filter(pk=self.pk).first()
+        if old is None or not self.is_attached():
+            return
+        if old.value_type != self.value_type:
+            raise ValidationError(
+                f"{old.name!r} is in use: its value type cannot change. Retire it and "
+                f"create a new property instead.")
+        if old.unit_id != self.unit_id:
+            raise ValidationError(
+                f"{old.name!r} is in use: its unit cannot change. Retire it and "
+                f"create a new property instead.")
+        if (old.min_value, old.max_value, old.options) != (
+                self.min_value, self.max_value, self.options):
+            bad = 0
+            for _row, v in self._stored_values():
+                try:
+                    self.validate_value(v)
+                except ValidationError:
+                    bad += 1
+            if bad:
+                raise ValidationError(
+                    f"Cannot change the limits or options of {self.name!r}: "
+                    f"{bad} stored value(s) would become invalid.")
 
     def save(self, *args, **kwargs):
         if not self.id:
             self.id = str(uuid.uuid4())
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.name
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(unit__isnull=True) | models.Q(value_type="number"),
+                name="propertydef_unit_only_for_number"),
+            models.CheckConstraint(
+                condition=(models.Q(min_value__isnull=True, max_value__isnull=True)
+                           | models.Q(value_type="number")),
+                name="propertydef_limits_only_for_number"),
+            models.CheckConstraint(
+                condition=(models.Q(min_value__isnull=True) | models.Q(max_value__isnull=True)
+                           | models.Q(min_value__lte=models.F("max_value"))),
+                name="propertydef_min_not_above_max"),
+        ]
+
+
+class PropertyGroup(models.Model):
+    """A named set of catalog entries ("Server", "Mechanical", "Documentation"),
+    purely a convenience for the picker: applying a group attaches its
+    properties to a component. There is no live link afterwards."""
+    id          = models.CharField(max_length=36, primary_key=True, editable=False)
+    name        = models.CharField(max_length=128, unique=True)
+    description = models.TextField(blank=True)
+    properties  = models.ManyToManyField(PropertyDef, blank=True, related_name="groups")
+    created_by  = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    created_on  = models.DateTimeField(default=timezone.now, editable=False)
+
+    def save(self, *args, **kwargs):
+        if not self.id:
+            self.id = str(uuid.uuid4())
+        self.full_clean()
         super().save(*args, **kwargs)
 
     def __str__(self):
@@ -255,42 +566,334 @@ class OwnedModel(models.Model):
 
 
 # ---------------------------------------------------------------------------
-# Cross-domain: PropertyValue and LogEntry
+# Cross-domain: property values and LogEntry
+#
+# Three value tables share the same typed columns (TypedValue):
+#   ComponentProperty  a catalog property attached to a component; holds the
+#                      component's value (the default its instances inherit),
+#                      or a fixed value that instances cannot override.
+#   InstanceValue      one instance's override of a component property.
+#   DesignProperty     a plain value on a design (no inheritance).
+# The effective value of a property on an instance is the override if there
+# is one, else the component's value (ComponentInstance.effective_properties).
+# All writes go through hdb/properties.py, which checks permissions and logs.
 # ---------------------------------------------------------------------------
 
-class PropertyValue(models.Model):
-    id = models.CharField(max_length=36, primary_key=True, editable=False)
-    property_type = models.ForeignKey(PropertyType, on_delete=models.CASCADE)
-    tag           = models.CharField(max_length=128, blank=True)
-    value         = models.TextField(blank=True)
-    # For handler="document"/"image" property types: an actual uploaded file.
-    # value is still used as a fallback for a plain pasted URL (e.g. a link
-    # to an externally-hosted datasheet) when no file is attached.
-    file          = models.FileField(upload_to="property_files/", null=True, blank=True)
-    units         = models.CharField(max_length=64,  blank=True)
-    description   = models.TextField(blank=True)
-    is_dynamic    = models.BooleanField(default=False)
-    user_writable = models.BooleanField(default=True)
+def _value_constraints(prefix, require_value):
+    """CHECK constraints for a typed value table: exactly the column that
+    matches value_type may be filled (or, where a value is optional, none).
+    value_type is a copy of the definition's type, kept in step by save();
+    the type of an attached definition is locked, so it cannot drift."""
+    Q = models.Q
+    text_empty = Q(value_text="")
+    no_number = Q(value_number__isnull=True)
+    no_bool = Q(value_bool__isnull=True)
+    no_date = Q(value_date__isnull=True)
+    file_empty = Q(value_file="") | Q(value_file__isnull=True)
+    text_only = ~text_empty & no_number & no_bool & no_date & file_empty
+    number_only = text_empty & Q(value_number__isnull=False) & no_bool & no_date & file_empty
+    bool_only = text_empty & no_number & Q(value_bool__isnull=False) & no_date & file_empty
+    date_only = text_empty & no_number & no_bool & Q(value_date__isnull=False) & file_empty
+    file_only = text_empty & no_number & no_bool & no_date & ~file_empty
+    ok = (
+        (Q(value_type__in=list(TEXT_LIKE_TYPES)) & text_only)
+        | (Q(value_type=VALUE_NUMBER) & number_only)
+        | (Q(value_type=VALUE_BOOLEAN) & bool_only)
+        | (Q(value_type=VALUE_DATE) & date_only)
+        | (Q(value_type=VALUE_FILE) & file_only)
+    )
+    if not require_value:
+        ok = ok | (text_empty & no_number & no_bool & no_date & file_empty)
+    return [models.CheckConstraint(condition=ok, name=f"{prefix}_value_matches_type")]
 
-    # One of these FKs is set; the rest are NULL
-    component          = models.ForeignKey("Component",         null=True, blank=True, on_delete=models.CASCADE, related_name="properties")
-    component_instance = models.ForeignKey("ComponentInstance", null=True, blank=True, on_delete=models.CASCADE, related_name="properties")
-    design             = models.ForeignKey("Design",            null=True, blank=True, on_delete=models.CASCADE, related_name="properties")
-    design_element     = models.ForeignKey("DesignElement",     null=True, blank=True, on_delete=models.CASCADE, related_name="properties")
 
-    created_on  = models.DateTimeField(default=timezone.now, editable=False)
-    modified_on = models.DateTimeField(auto_now=True)
+class TypedValue(models.Model):
+    """Abstract base: one value, held in the column that matches the type of
+    the property definition. Concrete classes provide definition()."""
+    value_type   = models.CharField(max_length=16, choices=VALUE_TYPE_CHOICES, editable=False)
+    value_text   = models.TextField(blank=True, default="")
+    value_number = models.FloatField(null=True, blank=True)
+    value_bool   = models.BooleanField(null=True, blank=True)
+    value_date   = models.DateField(null=True, blank=True)
+    value_file   = models.FileField(upload_to="property_files/", null=True, blank=True)
+
+    class Meta:
+        abstract = True
+
+    def definition(self):
+        raise NotImplementedError
+
+    def _type(self):
+        return self.value_type or self.definition().value_type
+
+    def get_value(self):
+        """The python value (str, float, bool, date, FieldFile) or None."""
+        vt = self._type()
+        if vt in TEXT_LIKE_TYPES:
+            return self.value_text or None
+        if vt == VALUE_NUMBER:
+            return self.value_number
+        if vt == VALUE_BOOLEAN:
+            return self.value_bool
+        if vt == VALUE_DATE:
+            return self.value_date
+        return self.value_file if self.value_file else None
+
+    def has_value(self):
+        return self.get_value() is not None
+
+    def set_value(self, v):
+        """Store a python value (already coerced), clearing the other columns."""
+        self.value_text = ""
+        self.value_number = None
+        self.value_bool = None
+        self.value_date = None
+        col = VALUE_COLUMN[self._type()]
+        if col == "value_file":
+            if v is not None:
+                self.value_file = v
+            return
+        self.value_file = None
+        setattr(self, col, "" if (col == "value_text" and v is None) else v)
+
+    def assign(self, raw):
+        """Set the value from user/API input (string, number, bool, date);
+        blank clears it. Raises ValidationError."""
+        d = self.definition()
+        v = d.coerce(raw)
+        d.validate_value(v)
+        self.set_value(v)
+
+    def display(self):
+        """The value as text, without the unit."""
+        v = self.get_value()
+        if v is None:
+            return ""
+        vt = self._type()
+        if vt == VALUE_NUMBER:
+            return format_number(v)
+        if vt == VALUE_BOOLEAN:
+            return "Yes" if v else "No"
+        if vt == VALUE_DATE:
+            return v.isoformat()
+        if vt == VALUE_FILE:
+            return v.name.replace("property_files/", "", 1)
+        return str(v)
+
+    def input_value(self):
+        """The value as a form control expects it (what <input> / <select>
+        is pre-filled with)."""
+        v = self.get_value()
+        if v is None:
+            return ""
+        vt = self._type()
+        if vt == VALUE_BOOLEAN:
+            return "true" if v else "false"
+        if vt == VALUE_FILE:
+            return ""
+        return self.display()
+
+    @property
+    def is_image(self):
+        """True for an uploaded file that a browser can show as a picture."""
+        if self._type() != VALUE_FILE or not self.value_file:
+            return False
+        return self.value_file.name.lower().endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"))
+
+    def _check_value(self):
+        d = self.definition()
+        expected = VALUE_COLUMN[d.value_type]
+        filled = {
+            "value_text":   bool(self.value_text),
+            "value_number": self.value_number is not None,
+            "value_bool":   self.value_bool is not None,
+            "value_date":   self.value_date is not None,
+            "value_file":   bool(self.value_file),
+        }
+        stray = [c for c, f in filled.items() if f and c != expected]
+        if stray:
+            raise ValidationError(
+                f"{d.name} is a {d.get_value_type_display()} property; "
+                f"a value was supplied in the wrong form.")
+        v = self.get_value()
+        if v is not None and d.value_type != VALUE_FILE:
+            d.validate_value(v)
 
     def save(self, *args, **kwargs):
         if not self.id:
             self.id = str(uuid.uuid4())
+        self.value_type = self.definition().value_type
+        self._check_value()
+        old_file = None
+        if not self._state.adding:
+            old_file = (type(self).objects.filter(pk=self.pk)
+                        .values_list("value_file", flat=True).first())
+        super().save(*args, **kwargs)
+        new_file = self.value_file.name if self.value_file else ""
+        if old_file and old_file != new_file:
+            # A replaced file must not linger on disk.
+            self.value_file.storage.delete(old_file)
+
+
+class ComponentProperty(TypedValue):
+    id           = models.CharField(max_length=36, primary_key=True, editable=False)
+    component    = models.ForeignKey("Component", on_delete=models.CASCADE, related_name="properties")
+    property_def = models.ForeignKey(PropertyDef, on_delete=models.PROTECT, related_name="component_values")
+    # Fixed: the value belongs to the component and every instance inherits
+    # it unchanged; instances cannot override it. Only a catalog admin may
+    # correct it afterwards (hdb.properties.set_component_value).
+    fixed        = models.BooleanField(default=False)
+    created_on   = models.DateTimeField(default=timezone.now, editable=False)
+    modified_on  = models.DateTimeField(auto_now=True)
+
+    def definition(self):
+        return self.property_def
+
+    def save(self, *args, **kwargs):
+        if self._state.adding and self.property_def.retired:
+            raise ValidationError(f"{self.property_def.name!r} is retired and cannot be attached.")
+        if self.fixed:
+            if not self.has_value():
+                raise ValidationError(f"{self.property_def.name}: a fixed property needs a value.")
+            if not self._state.adding and self.instance_values.exists():
+                raise ValidationError(
+                    f"{self.property_def.name}: {self.instance_values.count()} instance(s) override "
+                    f"this property; remove the overrides before making it fixed.")
         super().save(*args, **kwargs)
 
     def __str__(self):
-        return f"{self.property_type.name}: {self.value[:40]}"
+        return f"{self.component.name}: {self.property_def.name}"
 
     class Meta:
-        ordering = ["property_type__name"]
+        ordering = ["property_def__name"]
+        constraints = [
+            models.UniqueConstraint(fields=["component", "property_def"],
+                                    name="componentproperty_unique_per_component"),
+            *_value_constraints("componentproperty", require_value=False),
+        ]
+
+
+class InstanceValue(TypedValue):
+    """One instance's own value for a property its component carries."""
+    id                 = models.CharField(max_length=36, primary_key=True, editable=False)
+    instance           = models.ForeignKey("ComponentInstance", on_delete=models.CASCADE, related_name="overrides")
+    component_property = models.ForeignKey(ComponentProperty, on_delete=models.PROTECT, related_name="instance_values")
+    created_on         = models.DateTimeField(default=timezone.now, editable=False)
+    modified_on        = models.DateTimeField(auto_now=True)
+
+    def definition(self):
+        return self.component_property.property_def
+
+    def save(self, *args, **kwargs):
+        cp = self.component_property
+        if self.instance.component_id != cp.component_id:
+            raise ValidationError(
+                f"{cp.property_def.name} belongs to {cp.component.name!r}, "
+                f"not to this instance's component.")
+        if cp.fixed:
+            raise ValidationError(f"{cp.property_def.name} is fixed by the component; it cannot be overridden.")
+        if not self.has_value():
+            raise ValidationError(f"{cp.property_def.name}: an override needs a value "
+                                  f"(delete the override to go back to the component's value).")
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.instance}: {self.component_property.property_def.name}"
+
+    class Meta:
+        ordering = ["component_property__property_def__name"]
+        constraints = [
+            models.UniqueConstraint(fields=["instance", "component_property"],
+                                    name="instancevalue_unique_per_instance"),
+            *_value_constraints("instancevalue", require_value=True),
+        ]
+
+
+class DesignProperty(TypedValue):
+    id           = models.CharField(max_length=36, primary_key=True, editable=False)
+    design       = models.ForeignKey("Design", on_delete=models.CASCADE, related_name="properties")
+    property_def = models.ForeignKey(PropertyDef, on_delete=models.PROTECT, related_name="design_values")
+    created_on   = models.DateTimeField(default=timezone.now, editable=False)
+    modified_on  = models.DateTimeField(auto_now=True)
+
+    def definition(self):
+        return self.property_def
+
+    def save(self, *args, **kwargs):
+        if self._state.adding and self.property_def.retired:
+            raise ValidationError(f"{self.property_def.name!r} is retired and cannot be attached.")
+        if not self.has_value():
+            raise ValidationError(f"{self.property_def.name}: a value is required.")
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.design.name}: {self.property_def.name}"
+
+    class Meta:
+        ordering = ["property_def__name"]
+        constraints = [
+            models.UniqueConstraint(fields=["design", "property_def"],
+                                    name="designproperty_unique_per_design"),
+            *_value_constraints("designproperty", require_value=True),
+        ]
+
+
+@receiver(post_delete, sender=ComponentProperty, dispatch_uid="hdb_cp_file_cleanup")
+@receiver(post_delete, sender=InstanceValue, dispatch_uid="hdb_iv_file_cleanup")
+@receiver(post_delete, sender=DesignProperty, dispatch_uid="hdb_dp_file_cleanup")
+def _delete_value_file(sender, instance, **kwargs):
+    """Django does not remove the file of a deleted row (including rows
+    deleted by a cascade); do it here so nothing is left on disk."""
+    if instance.value_file:
+        instance.value_file.delete(save=False)
+
+
+class EffectiveProperty:
+    """One line of an instance's property panel: the component's property
+    plus the instance's override of it, if any."""
+    def __init__(self, component_property, override=None):
+        self.component_property = component_property
+        self.override = override
+
+    @property
+    def definition(self):
+        return self.component_property.property_def
+
+    @property
+    def fixed(self):
+        return self.component_property.fixed
+
+    @property
+    def is_overridden(self):
+        return self.override is not None
+
+    @property
+    def row(self):
+        """The row that supplies the effective value."""
+        return self.override if self.override is not None else self.component_property
+
+    @property
+    def value(self):
+        return self.row.get_value()
+
+    def display(self):
+        return self.row.display()
+
+    @property
+    def unit_symbol(self):
+        return self.definition.unit_symbol
+
+    @property
+    def input_value(self):
+        return self.row.input_value()
+
+    @property
+    def is_image(self):
+        return self.row.is_image
+
+    @property
+    def file(self):
+        return self.row.value_file if self.definition.value_type == VALUE_FILE and self.row.value_file else None
 
 
 class LogEntry(models.Model):
@@ -498,24 +1101,15 @@ class ComponentInstance(OwnedModel):
         self.validate_location()
 
     def effective_properties(self):
-        """Properties as they should be displayed/used for this instance:
-        the instance's own PropertyValue rows, plus its Component's rows for
-        any (property_type, tag) pair the instance hasn't overridden.
-
-        Matching on (property_type, tag) -- not property_type alone -- because
-        a single object can legitimately hold more than one PropertyValue of
-        the same type (e.g. two "Document" properties tagged "Datasheet" and
-        "Photo"); overriding one shouldn't hide the other. Rows with
-        component_instance_id == None in the result are inherited defaults;
-        rows with it set are the instance's own (added or overriding).
-        """
-        own = list(self.properties.select_related('property_type').all())
-        overridden = {(pv.property_type_id, pv.tag) for pv in own}
-        inherited = [
-            pv for pv in self.component.properties.select_related('property_type').all()
-            if (pv.property_type_id, pv.tag) not in overridden
-        ]
-        return sorted(inherited + own, key=lambda pv: (pv.property_type.name, pv.tag))
+        """The property panel of this instance: one EffectiveProperty per
+        property its component carries, each with this instance's override
+        (if any). The value shown is the override, else the component's."""
+        cps = list(self.component.properties
+                   .select_related("property_def__unit").all())
+        overrides = {o.component_property_id: o
+                     for o in self.overrides.select_related("component_property").all()}
+        out = [EffectiveProperty(cp, overrides.get(cp.pk)) for cp in cps]
+        return sorted(out, key=lambda e: e.definition.name.lower())
 
     def __str__(self):
         label = self.tag or str(self.pk)[:8]

@@ -48,6 +48,15 @@ latter two being optinal. Inventory items cannot have blank fields for location.
  * DAQ server
 
  Create between 2 and 5 component instances for each component.
+
+* Property catalog (see `hdb/catalog_seed.py`; only missing entries are ever added):
+  * Units: mm, kg, W, V, nA, ps, °C (one standard unit per dimension)
+  * Definitions: Weight, Length, Width, Height, Timing Constant, Dark Current, Gain, OS, DB,
+    Power Consumption, Dual Power, Manufacture Date, Datasheet, Photo, Drawing, Manual, Test Report, ...
+  * Groups: Mechanical, Documentation, Sensor, DAQ Server
+  * Values go through `hdb.properties` (never create `ComponentProperty` rows directly):
+    crystal and SiPM size/weight/photo, the DAQ Server group on the DAQ server component
+    (Dual Power fixed), and a few instance overrides.
  
 
 ## Deployment (epic-hwdb01, RHEL 9)

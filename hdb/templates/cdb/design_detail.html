@@ -221,35 +221,34 @@ dialog.modal::backdrop { background: rgba(20,23,34,.45); }
       </div>
       {% if design.properties.all %}
       <div class="prop-list">
-        {% for pv in design.properties.all %}
+        {% for dp in design.properties.all %}
         <div class="prop-row" style="justify-content:flex-start;gap:8px">
           <div style="display:flex;justify-content:space-between;align-items:baseline;flex:1;min-width:0;gap:8px">
-            <span class="prop-name">{{ pv.property_type }}{% if pv.tag %} <span style="color:var(--muted);font-size:11px">({{ pv.tag }})</span>{% endif %}</span>
+            <span class="prop-name" title="{{ dp.property_def.description }}">{{ dp.property_def.name }}</span>
             <span class="prop-value" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-              {% if pv.property_type.handler == 'document' or pv.property_type.handler == 'image' or pv.file %}
-                {% if pv.file %}
-                  {% if pv.property_type.handler == 'image' %}
-                    <a href="{{ pv.file.url }}" target="_blank" rel="noopener"><img src="{{ pv.file.url }}" style="max-height:60px;max-width:120px;border-radius:6px;display:block"></a>
-                  {% else %}
-                    <a href="{{ pv.file.url }}" target="_blank" rel="noopener" class="prop-link-trunc" title="{{ pv.file.name|cut:'property_files/' }}">📎 {{ pv.file.name|cut:"property_files/" }}</a>
-                  {% endif %}
-                {% elif pv.value %}
-                  <a href="{{ pv.value }}" target="_blank" rel="noopener" class="prop-link-trunc" title="{{ pv.value }}">{{ pv.value }}</a>
-                {% endif %}
-                {% if pv.units %}<span style="color:var(--muted);font-size:11px">{{ pv.units }}</span>{% endif %}
-              {% elif can_add_property %}
-                <form method="post" action="{% url 'design-property-update' design.pk pv.pk %}" style="display:flex;gap:6px;align-items:center;margin:0">
+              {% if can_add_property %}
+                <form method="post" action="{% url 'design-property-update' design.pk dp.pk %}"{% if dp.property_def.value_type == 'file' %} enctype="multipart/form-data"{% endif %} style="display:flex;gap:6px;align-items:center;margin:0;flex-wrap:wrap">
                   {% csrf_token %}
-                  <input type="text" name="value" value="{{ pv.value }}" placeholder="value" style="width:90px;padding:4px 7px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;color:var(--text);background:var(--surface)">
-                  <input type="text" name="units" value="{{ pv.units }}" placeholder="units" style="width:55px;padding:4px 7px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;color:var(--text);background:var(--surface)">
-                  <button type="submit" title="Save" style="background:none;border:1px solid var(--border);border-radius:6px;color:var(--accent);cursor:pointer;font-size:12px;padding:4px 8px;font-weight:600">Save</button>
+                  {% if dp.property_def.value_type == 'file' %}
+                    {% include "cdb/_prop_display.html" with d=dp.property_def text=dp.display file=dp.value_file is_image=dp.is_image %}
+                  {% endif %}
+                  {% include "cdb/_prop_input.html" with d=dp.property_def current=dp.input_value %}
+                  <button type="submit" title="Save" class="prop-save">Save</button>
                 </form>
               {% else %}
-                {{ pv.value }}
-                {% if pv.units %}<span style="color:var(--muted);font-size:11px">{{ pv.units }}</span>{% endif %}
+                {% include "cdb/_prop_display.html" with d=dp.property_def text=dp.display file=dp.value_file is_image=dp.is_image %}
               {% endif %}
             </span>
           </div>
+          {% if can_add_property %}
+          <form method="post" action="{% url 'design-property-delete' design.pk dp.pk %}"
+                onsubmit="return confirm('Remove this property?{% if dp.value_file %} The attached file will be deleted too.{% endif %}');"
+                style="margin:0;flex-shrink:0">
+            {% csrf_token %}
+            <button type="submit" title="Remove property"
+                    style="background:none;border:none;color:var(--muted);cursor:pointer;font-size:15px;line-height:1;padding:2px 4px">✕</button>
+          </form>
+          {% endif %}
         </div>
         {% endfor %}
       </div>
@@ -272,56 +271,8 @@ dialog.modal::backdrop { background: rgba(20,23,34,.45); }
 </div>
 
 {% if can_add_property %}
-<dialog id="add-property-modal" class="modal">
-  <form method="post" action="{% url 'design-detail' design.pk %}" enctype="multipart/form-data">
-    {% csrf_token %}
-    <div class="modal-header"><h2>Add Property</h2></div>
-    <div class="modal-body">
-      {% if form_error %}<div class="modal-error">{{ form_error }}</div>{% endif %}
-      <div class="modal-field">
-        <label for="dp-type">Property Type *</label>
-        <select id="dp-type" name="property_type" required>
-          <option value="">—</option>
-          {% for pt in property_types %}
-          <option value="{{ pt.pk }}" {% if form_data.property_type == pt.pk %}selected{% endif %}>{{ pt.name }}</option>
-          {% endfor %}
-        </select>
-      </div>
-      <div class="modal-field">
-        <label for="dp-tag">Tag</label>
-        <input type="text" id="dp-tag" name="tag" value="{{ form_data.tag|default:'' }}" placeholder="optional label, e.g. Datasheet">
-      </div>
-      <div class="modal-field">
-        <label for="dp-value">Value</label>
-        <input type="text" id="dp-value" name="value" value="{{ form_data.value|default:'' }}" placeholder="text value, or a URL if not uploading a file">
-      </div>
-      <div class="modal-field">
-        <label for="dp-units">Units</label>
-        <input type="text" id="dp-units" name="units" value="{{ form_data.units|default:'' }}">
-      </div>
-      <div class="modal-field">
-        <label for="dp-file">File</label>
-        <input type="file" id="dp-file" name="file">
-        <div style="font-size:11px;color:var(--muted);margin-top:4px">For Document/Image property types — attach a file instead of (or in addition to) a value.</div>
-      </div>
-    </div>
-    <div class="modal-footer">
-      <button type="button" class="btn btn-ghost" onclick="document.getElementById('add-property-modal').close()">Cancel</button>
-      <button type="submit" class="btn btn-primary">Add</button>
-    </div>
-  </form>
-</dialog>
-<script>
-(function () {
-  var dlg = document.getElementById('add-property-modal');
-  dlg.addEventListener('click', function (e) {
-    if (e.target === dlg) dlg.close();
-  });
-  {% if open_modal %}
-  dlg.showModal();
-  {% endif %}
-})();
-</script>
+{% url 'design-detail' design.pk as picker_action %}
+{% include "cdb/_prop_picker.html" with action_url=picker_action %}
 {% endif %}
 
 {% if can_edit_elements %}

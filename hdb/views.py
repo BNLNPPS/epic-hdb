@@ -23,7 +23,9 @@ GET /api/designs/                        all designs  (filter: project, owner_gr
 GET /api/designs/<id>/
 GET /api/designs/<id>/bom/               Bill-of-Materials (walks sub-designs recursively)
 
-GET /api/property-types/                 (filter: category, handler)
+GET /api/property-definitions/           the property catalog (filter: category, value_type, unit, retired)
+GET /api/units/                          units used by numeric properties (filter: dimension)
+GET /api/property-groups/                named sets of catalog properties
 GET /api/logs/                           all log entries (filter: topic, component, instance, design)
 
 Note: all endpoints require djangorestframework to be installed.
@@ -41,14 +43,14 @@ try:
 
     from django.contrib.auth.models import Group
     from .models import (
-        Institution, Location, PropertyType, LogEntry,
+        Institution, Location, LogEntry, Unit, PropertyDef, PropertyGroup,
         Component, ComponentInstance, Design, DesignElement,
     )
     from .serializers import (
         GroupSerializer,
         InstitutionSerializer,
         LocationSerializer, LocationListSerializer,
-        PropertyTypeSerializer, LogEntrySerializer,
+        PropertyDefSerializer, UnitSerializer, PropertyGroupSerializer, LogEntrySerializer,
         ComponentSerializer, ComponentListSerializer,
         ComponentInstanceSerializer, ComponentInstanceListSerializer,
         DesignSerializer, DesignListSerializer,
@@ -65,7 +67,9 @@ try:
             "components":     reverse("component-list-api",    request=request),
             "inventory":      reverse("instance-list",     request=request),
             "designs":        reverse("design-list-api",       request=request),
-            "property_types": reverse("propertytype-list", request=request),
+            "property_definitions": reverse("propertydef-list", request=request),
+            "units":          reverse("unit-list", request=request),
+            "property_groups": reverse("propertygroup-list", request=request),
             "logs":           reverse("log-list-api",          request=request),
         })
 
@@ -178,7 +182,7 @@ try:
     class ComponentDetailView(generics.RetrieveAPIView):
         queryset = Component.objects.prefetch_related(
             "componentsource_set__source",
-            "properties__property_type",
+            "properties__property_def__unit",
             "log_entries",
         ).select_related("technical_system", "owner_group", "owner_user")
         serializer_class = ComponentSerializer
@@ -239,7 +243,7 @@ try:
         group-ownership model here, same as everywhere else in the app.
         """
         queryset = ComponentInstance.objects.prefetch_related(
-            "properties__property_type", "log_entries"
+            "log_entries"
         ).select_related("component", "location", "location__institution",
                          "owner_group", "owner_user")
         serializer_class = ComponentInstanceSerializer
@@ -292,7 +296,7 @@ try:
     class DesignDetailView(generics.RetrieveAPIView):
         queryset = Design.objects.prefetch_related(
             "elements__component", "elements__child_design",
-            "properties__property_type", "log_entries",
+            "properties__property_def__unit", "log_entries",
         ).select_related("owner_group", "owner_user")
         serializer_class = DesignSerializer
 
@@ -343,25 +347,45 @@ try:
                 "bom":         bom,
             })
 
-    # ── Property types & logs ────────────────────────────────────────────────
+    # ── Property catalog & logs ────────────────────────────────────────────────
 
-    class PropertyTypeListView(generics.ListAPIView):
-        queryset         = PropertyType.objects.all()
-        serializer_class = PropertyTypeSerializer
+    class PropertyDefListView(generics.ListAPIView):
+        serializer_class = PropertyDefSerializer
         filter_backends  = [filters.SearchFilter, filters.OrderingFilter]
         search_fields    = ["name", "description"]
         ordering_fields  = ["name", "category"]
 
         def get_queryset(self):
-            qs = PropertyType.objects.all()
+            qs = PropertyDef.objects.select_related("unit")
             for param, field in [
-                ("category", "category__iexact"),
-                ("handler",  "handler__iexact"),
+                ("category",   "category__iexact"),
+                ("value_type", "value_type__iexact"),
+                ("unit",       "unit__symbol"),
             ]:
                 val = self.request.query_params.get(param)
                 if val:
                     qs = qs.filter(**{field: val})
+            retired = self.request.query_params.get("retired")
+            if retired is not None:
+                qs = qs.filter(retired=retired.lower() in ("1", "true", "yes"))
             return qs
+
+    class UnitListView(generics.ListAPIView):
+        serializer_class = UnitSerializer
+        filter_backends  = [filters.SearchFilter, filters.OrderingFilter]
+        search_fields    = ["symbol", "dimension"]
+        ordering_fields  = ["symbol", "dimension"]
+
+        def get_queryset(self):
+            qs = Unit.objects.all()
+            dim = self.request.query_params.get("dimension")
+            return qs.filter(dimension__iexact=dim) if dim else qs
+
+    class PropertyGroupListView(generics.ListAPIView):
+        queryset         = PropertyGroup.objects.prefetch_related("properties")
+        serializer_class = PropertyGroupSerializer
+        filter_backends  = [filters.SearchFilter]
+        search_fields    = ["name", "description"]
 
     class LogListView(generics.ListAPIView):
         serializer_class = LogEntrySerializer

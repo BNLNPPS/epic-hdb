@@ -710,9 +710,11 @@ owner_user: crafts
 owner_group: BEMC
 instance_count: 3
 properties:
-- property_type: Weight
-  value: '0.45'
-  units: kg
+- id: 5f0c...
+  property: Weight
+  value: 0.45
+  unit: kg
+  fixed: false
 ...
 ```
 

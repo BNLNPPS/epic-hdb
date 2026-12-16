@@ -5,7 +5,8 @@ DRF serializers for the Hardware Database (HDB).
 from rest_framework import serializers
 from django.contrib.auth.models import Group
 from .models import (
-    Institution, Location, PropertyType, PropertyValue, LogEntry,
+    Institution, Location, LogEntry,
+    Unit, PropertyDef, PropertyGroup, ComponentProperty, DesignProperty,
     TechnicalSystem, Source,
     Component, ComponentSource,
     ComponentInstance,
@@ -61,22 +62,94 @@ class LocationListSerializer(serializers.ModelSerializer):
     def get_institution_name(self, obj): return str(obj.institution) if obj.institution else None
 
 
-class PropertyTypeSerializer(serializers.ModelSerializer):
+class UnitSerializer(serializers.ModelSerializer):
     class Meta:
-        model  = PropertyType
-        fields = ["id", "name", "category", "handler",
-                  "description", "default_units", "default_value"]
+        model  = Unit
+        fields = ["id", "symbol", "dimension", "description"]
 
 
-class PropertyValueSerializer(serializers.ModelSerializer):
-    property_type_name    = serializers.CharField(source="property_type.name",    read_only=True)
-    property_type_handler = serializers.CharField(source="property_type.handler", read_only=True)
+class PropertyDefSerializer(serializers.ModelSerializer):
+    unit_symbol = serializers.CharField(source="unit.symbol", read_only=True, default=None)
 
     class Meta:
-        model  = PropertyValue
-        fields = ["id", "property_type", "property_type_name", "property_type_handler",
-                  "tag", "value", "units", "description",
-                  "is_dynamic", "user_writable", "created_on", "modified_on"]
+        model  = PropertyDef
+        fields = ["id", "name", "category", "description", "value_type",
+                  "unit", "unit_symbol", "options", "min_value", "max_value",
+                  "default_value", "retired"]
+
+
+class PropertyGroupSerializer(serializers.ModelSerializer):
+    property_names = serializers.SerializerMethodField()
+
+    class Meta:
+        model  = PropertyGroup
+        fields = ["id", "name", "description", "properties", "property_names"]
+
+    def get_property_names(self, obj):
+        return [p.name for p in obj.properties.order_by("name")]
+
+
+def _json_value(row):
+    """A property value as plain JSON: number, bool, ISO date, string, or a
+    file's URL; None when unset."""
+    v = row.get_value()
+    if v is None:
+        return None
+    vt = row._type()
+    if vt == "date":
+        return v.isoformat()
+    if vt == "file":
+        try:
+            return v.url
+        except ValueError:
+            return v.name
+    return v
+
+
+class _PropertyBase(serializers.Serializer):
+    """Shared shape of every property line the API returns."""
+    property_def = serializers.SerializerMethodField()
+    name         = serializers.SerializerMethodField()
+    value_type   = serializers.SerializerMethodField()
+    unit         = serializers.SerializerMethodField()
+    value        = serializers.SerializerMethodField()
+    display      = serializers.SerializerMethodField()
+
+    def _def(self, obj):
+        return obj.property_def
+
+    def get_property_def(self, obj): return self._def(obj).pk
+    def get_name(self, obj):         return self._def(obj).name
+    def get_value_type(self, obj):   return self._def(obj).value_type
+    def get_unit(self, obj):         return self._def(obj).unit_symbol or None
+    def get_value(self, obj):        return _json_value(obj)
+    def get_display(self, obj):      return obj.display()
+
+
+class ComponentPropertySerializer(_PropertyBase):
+    """A property attached to a component: its value is what instances
+    inherit, unless `fixed` (instances cannot override it)."""
+    id    = serializers.CharField(read_only=True)
+    fixed = serializers.BooleanField(read_only=True)
+
+
+class DesignPropertySerializer(_PropertyBase):
+    id = serializers.CharField(read_only=True)
+
+
+class EffectivePropertySerializer(_PropertyBase):
+    """A line of an instance's property panel (ComponentInstance.effective_properties):
+    the instance's own value if `overridden`, else the component's."""
+    fixed      = serializers.SerializerMethodField()
+    overridden = serializers.SerializerMethodField()
+
+    def _def(self, obj):
+        return obj.definition
+
+    def get_value(self, obj):    return _json_value(obj.row)
+    def get_display(self, obj):  return obj.display()
+    def get_fixed(self, obj):    return obj.fixed
+    def get_overridden(self, obj): return obj.is_overridden
 
 
 class LogEntrySerializer(serializers.ModelSerializer):
@@ -134,7 +207,7 @@ class ComponentSerializer(serializers.ModelSerializer):
     owner_group_name      = serializers.CharField(source="owner_group.name",      read_only=True)
     owner_username        = serializers.CharField(source="owner_user.username",   read_only=True)
     sources               = ComponentSourceSerializer(source="componentsource_set", many=True, read_only=True)
-    properties            = PropertyValueSerializer(many=True, read_only=True)
+    properties            = ComponentPropertySerializer(many=True, read_only=True)
     log_entries           = LogEntrySerializer(many=True, read_only=True)
     instance_count        = serializers.SerializerMethodField()
 
@@ -176,7 +249,7 @@ class ComponentInstanceSerializer(serializers.ModelSerializer):
     institution_name = serializers.SerializerMethodField()
     owner_group_name = serializers.CharField(source="owner_group.name",    read_only=True)
     owner_username   = serializers.CharField(source="owner_user.username", read_only=True)
-    properties       = PropertyValueSerializer(many=True, read_only=True)
+    properties       = serializers.SerializerMethodField()
     log_entries      = LogEntrySerializer(many=True, read_only=True)
 
     class Meta:
@@ -188,6 +261,9 @@ class ComponentInstanceSerializer(serializers.ModelSerializer):
                   "owner_group", "owner_group_name",
                   "group_writeable", "created_on", "modified_on",
                   "properties", "log_entries"]
+
+    def get_properties(self, obj):
+        return EffectivePropertySerializer(obj.effective_properties(), many=True).data
 
     def get_location_path(self, obj):
         return obj.location.full_path() if obj.location else None
@@ -213,15 +289,13 @@ class DesignElementSerializer(serializers.ModelSerializer):
     # updated to match at the time -- it referenced a field that no longer
     # existed and broke GET /api/designs/.)
     installed_instance_ids = serializers.SerializerMethodField()
-    properties              = PropertyValueSerializer(many=True, read_only=True)
 
     class Meta:
         model  = DesignElement
         fields = ["id", "element_name", "element_type", "quantity", "description",
                   "component", "component_name",
                   "child_design", "child_design_name",
-                  "installed_instance_ids",
-                  "properties"]
+                  "installed_instance_ids"]
 
     def get_element_type(self, obj):
         return obj.element_type()
@@ -247,7 +321,7 @@ class DesignSerializer(serializers.ModelSerializer):
     owner_group_name = serializers.CharField(source="owner_group.name",    read_only=True)
     owner_username   = serializers.CharField(source="owner_user.username", read_only=True)
     elements         = DesignElementSerializer(many=True, read_only=True)
-    properties       = PropertyValueSerializer(many=True, read_only=True)
+    properties       = DesignPropertySerializer(many=True, read_only=True)
     log_entries      = LogEntrySerializer(many=True, read_only=True)
 
     class Meta:

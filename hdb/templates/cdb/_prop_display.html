@@ -1,0 +1,5 @@
+{# Read-only display of one property value. Context: d (PropertyDef), text (display string), file (FieldFile or None), is_image. #}
+{% if d.value_type == 'file' %}{% if file %}{% if is_image %}<a href="{{ file.url }}" target="_blank" rel="noopener"><img src="{{ file.url }}" alt="{{ text }}" style="max-height:60px;max-width:120px;border-radius:6px;display:block"></a>{% else %}<a href="{{ file.url }}" target="_blank" rel="noopener" class="prop-link-trunc" title="{{ text }}">📎 {{ text }}</a>{% endif %}{% else %}<span style="color:var(--muted)">—</span>{% endif %}
+{% elif d.value_type == 'link' %}{% if text %}<a href="{{ text }}" target="_blank" rel="noopener" class="prop-link-trunc" title="{{ text }}">{{ text }}</a>{% else %}<span style="color:var(--muted)">—</span>{% endif %}
+{% elif text %}<span>{{ text }}</span>{% if d.unit %}<span class="prop-unit">{{ d.unit.symbol }}</span>{% endif %}
+{% else %}<span style="color:var(--muted)">—</span>{% endif %}

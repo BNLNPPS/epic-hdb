@@ -13,9 +13,9 @@ from django.http import HttpResponseForbidden, HttpResponseNotAllowed, HttpRespo
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User, Group
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
-from django.db.models import Q, Count
+from django.db.models import Q, Count, Prefetch
 from django.core.paginator import Paginator
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -24,22 +24,38 @@ import qrcode
 from .models import (
     Component, ComponentInstance, Design, DesignElement,
     DesignTemplate, DesignTemplateElement, DesignElementInstance,
-    Institution, Location, LogEntry, TechnicalSystem, PropertyType, PropertyValue,
+    Institution, Location, LogEntry, TechnicalSystem,
+    PropertyDef, PropertyGroup, ComponentProperty, InstanceValue, DesignProperty,
     TEMPLATE_NESTING_MAX_DEPTH,
 )
+from . import properties as props
 
 
 
-def _property_get_or_create(defaults=None, **lookup):
-    """PropertyValue.objects.get_or_create, tolerant of pre-existing
-    duplicate rows for the same (owner, property_type, tag): the model has
-    no unique constraint, so a plain get_or_create raises
-    MultipleObjectsReturned (HTTP 500) once duplicates exist. Duplicates
-    are resolved to the oldest-keyed row, which the caller then updates."""
-    existing = PropertyValue.objects.filter(**lookup).order_by('pk').first()
-    if existing is not None:
-        return existing, False
-    return PropertyValue.objects.create(**lookup, **(defaults or {})), True
+def _property_action(request, fn, *args, **kwargs):
+    """Run a hdb.properties service call for a view. Returns (ok, response):
+    a PermissionDenied becomes a 403 response; a ValidationError is shown as
+    error messages on the next page (ok is False, response None)."""
+    try:
+        fn(*args, **kwargs)
+    except PermissionDenied as exc:
+        return False, HttpResponseForbidden(str(exc) or "Permission denied.")
+    except ValidationError as exc:
+        for m in exc.messages:
+            messages.error(request, m)
+        return False, None
+    return True, None
+
+
+def _available_property_defs(attached_ids):
+    """Catalog entries that can still be attached, grouped by category for
+    the picker: [(category label, [PropertyDef, ...]), ...]."""
+    defs = (PropertyDef.objects.filter(retired=False).exclude(pk__in=attached_ids)
+            .select_related('unit').order_by('category', 'name'))
+    labels = dict(PropertyDef.CATEGORY_CHOICES)
+    return [(labels.get(cat, cat), list(items))
+            for cat, items in groupby(defs, key=lambda d: d.category)]
+
 
 PAGE_SIZE = 20
 
@@ -474,17 +490,18 @@ def component_list(request):
 
 @login_required
 def component_detail(request, pk):
-    """Component detail page. Also handles the "Add Property" pop-up form:
-    a POST here (property_type, tag, value, units) creates a component-level
-    PropertyValue, which is then inherited by every ComponentInstance of this
-    component that doesn't already override that (property_type, tag) pair.
+    """Component detail page. Also handles the "Add Property" picker: a POST
+    here (property_def, value, file, fixed) attaches a catalog property to
+    the component (hdb.properties.attach_property); its value is inherited by
+    every instance unless the property is fixed or the instance overrides it.
     Members of the component's owner_group (or a superuser) may add/edit
-    properties -- 403 on a POST from anyone else, same authorization pattern
-    as the design-level equivalent."""
+    properties -- 403 on a POST from anyone else."""
     comp = get_object_or_404(
         Component.objects.prefetch_related(
             'componentsource_set__source',
-            'properties__property_type',
+            Prefetch('properties', queryset=(
+                ComponentProperty.objects.select_related('property_def__unit')
+                .annotate(n_overrides=Count('instance_values')))),
             'log_entries__logged_by',
             'instances__location__institution',
         ).select_related('technical_system', 'owner_group', 'owner_user'),
@@ -503,31 +520,21 @@ def component_detail(request, pk):
     if request.method == 'POST':
         if not can_edit_properties:
             return HttpResponseForbidden("You don't have permission to add properties to this component.")
-        property_type_id = request.POST.get('property_type') or None
-        tag               = request.POST.get('tag', '').strip()
-        value             = request.POST.get('value', '').strip()
-        units             = request.POST.get('units', '').strip()
-        uploaded_file     = request.FILES.get('file')
-        form_data = {'property_type': property_type_id or '', 'tag': tag, 'value': value, 'units': units}
-
-        if not property_type_id:
-            form_error = 'Property Type is required.'
+        definition = PropertyDef.objects.filter(pk=request.POST.get('property_def') or None).first()
+        form_data = {'property_def': request.POST.get('property_def', '')}
+        if definition is None:
+            form_error = 'Choose a property.'
         else:
-            # (component, property_type, tag) identifies "the same property".
-            # Re-submitting the same combination (e.g. re-uploading a
-            # replacement datasheet) should update that one row in place,
-            # not create a second row that duplicates it in the panel.
-            pv, created = _property_get_or_create(
-                component=comp, property_type_id=property_type_id, tag=tag,
-                defaults={'value': value, 'units': units, 'file': uploaded_file},
-            )
-            if not created:
-                pv.value = value
-                pv.units = units
-                if uploaded_file:
-                    pv.file = uploaded_file
-                pv.save()
-            return redirect('component-detail', pk=comp.pk)
+            try:
+                props.attach_property(
+                    comp, definition, request.user,
+                    raw=request.POST.get('value', ''), file=request.FILES.get('file'),
+                    fixed=bool(request.POST.get('fixed')))
+                return redirect('component-detail', pk=comp.pk)
+            except PermissionDenied as exc:
+                return HttpResponseForbidden(str(exc))
+            except ValidationError as exc:
+                form_error = ' '.join(exc.messages)
 
     # Distinct sites (institutions) among this component's instances, for the
     # site filter dropdown on the Inventory Instances panel.
@@ -577,18 +584,22 @@ def component_detail(request, pk):
     # a stable, predictable layout.
     sorted_props = sorted(
         comp.properties.all(),
-        key=lambda pv: (pv.units == '', pv.units, str(pv.property_type)),
+        key=lambda cp: (cp.property_def.unit_symbol == '', cp.property_def.unit_symbol,
+                        cp.property_def.name.lower()),
     )
     prop_groups = [
         {'units': units, 'items': list(items)}
-        for units, items in groupby(sorted_props, key=lambda pv: pv.units)
+        for units, items in groupby(sorted_props, key=lambda cp: cp.property_def.unit_symbol)
     ]
 
     context = {
         'component':        comp,
         'active_page':      'components',
         'sites':            sites,
-        'property_types':   PropertyType.objects.order_by('name'),
+        'available_defs':   (_available_property_defs([cp.property_def_id for cp in comp.properties.all()])
+                             if can_edit_properties else []),
+        'property_groups':  PropertyGroup.objects.annotate(n_props=Count('properties')).order_by('name'),
+        'is_catalog_admin': props.is_catalog_admin(request.user),
         'prop_groups':      prop_groups,
         'can_add_instance': can_add_instance,
         'can_edit_properties': can_edit_properties,
@@ -608,56 +619,74 @@ def component_detail(request, pk):
 
 @login_required
 def component_property_delete(request, pk, property_id):
-    """Remove a property from a component's Properties panel.
-    property_id is scoped to component=pk so a property can only be deleted
-    through the component it actually belongs to. If the property has an
-    attached file, it's removed from storage too -- Django does not delete
-    the underlying file automatically when a FileField-holding row is
-    deleted, so leaving this out would silently orphan files on disk.
-    Members of the component's owner_group (or a superuser) only; 403
-    otherwise -- same authorization check as component_detail's Add
-    Property form."""
+    """Remove a property from a component's Properties panel
+    (hdb.properties.detach_property). property_id is scoped to component=pk.
+    An operator may remove an ordinary property that no instance overrides;
+    removing a fixed property, or one with instance overrides, needs a
+    catalog admin and a reason. The attached file, if any, is deleted too."""
     comp = get_object_or_404(Component, pk=pk)
-    pv = get_object_or_404(PropertyValue, pk=property_id, component=comp)
-    user_group_ids = set(request.user.groups.values_list('id', flat=True))
-    can_edit_properties = (
-        (bool(comp.owner_group_id) and comp.owner_group_id in user_group_ids)
-        or request.user.is_superuser
-    )
+    cp = get_object_or_404(ComponentProperty, pk=property_id, component=comp)
     if request.method == 'POST':
-        if not can_edit_properties:
-            return HttpResponseForbidden("You don't have permission to delete properties of this component.")
-        if pv.file:
-            pv.file.delete(save=False)
-        pv.delete()
+        _ok, denied = _property_action(
+            request, props.detach_property, cp, request.user, reason=request.POST.get('reason', ''))
+        if denied:
+            return denied
     return redirect('component-detail', pk=comp.pk)
 
 
 @login_required
 def component_property_update(request, pk, property_id):
-    """Inline-edit a component property's value/units from the Properties
-    panel. property_id is scoped to component=pk, same protection as
-    component_property_delete. Document/Image property types (and any
-    property that happens to have a file attached) are excluded -- their
-    content is managed via file upload in the Add Property modal, not a
-    plain text field, so an edit attempt on one of those is silently
-    ignored rather than honoured. Members of the component's owner_group
-    (or a superuser) only; 403 otherwise, same authorization check as
-    component_property_delete."""
+    """Inline-edit a component property's value from the Properties panel
+    (hdb.properties.set_component_value). property_id is scoped to
+    component=pk. The value is validated against the property's type, unit
+    limits and options. Correcting a *fixed* value is limited to catalog
+    admins and needs a reason."""
     comp = get_object_or_404(Component, pk=pk)
-    pv = get_object_or_404(PropertyValue, pk=property_id, component=comp)
-    user_group_ids = set(request.user.groups.values_list('id', flat=True))
-    can_edit_properties = (
-        (bool(comp.owner_group_id) and comp.owner_group_id in user_group_ids)
-        or request.user.is_superuser
-    )
+    cp = get_object_or_404(ComponentProperty.objects.select_related('property_def__unit'),
+                           pk=property_id, component=comp)
     if request.method == 'POST':
-        if not can_edit_properties:
-            return HttpResponseForbidden("You don't have permission to edit properties of this component.")
-        if pv.property_type.handler not in ('document', 'image') and not pv.file:
-            pv.value = request.POST.get('value', '').strip()
-            pv.units = request.POST.get('units', '').strip()
-            pv.save()
+        _ok, denied = _property_action(
+            request, props.set_component_value, cp, request.user,
+            raw=request.POST.get('value'), file=request.FILES.get('file'),
+            reason=request.POST.get('reason', ''))
+        if denied:
+            return denied
+    return redirect('component-detail', pk=comp.pk)
+
+
+@login_required
+def component_property_fixed(request, pk, property_id):
+    """Make a component property fixed (instances inherit it unchanged and
+    cannot override it) or ordinary again. Catalog admins only, with a reason."""
+    comp = get_object_or_404(Component, pk=pk)
+    cp = get_object_or_404(ComponentProperty, pk=property_id, component=comp)
+    if request.method == 'POST':
+        _ok, denied = _property_action(
+            request, props.set_fixed, cp, request.POST.get('fixed') == '1', request.user,
+            request.POST.get('reason', ''))
+        if denied:
+            return denied
+    return redirect('component-detail', pk=comp.pk)
+
+
+@login_required
+def component_apply_group(request, pk):
+    """Attach every property of a catalog group that the component does not
+    have yet (defaults pre-filled). Safe to repeat."""
+    comp = get_object_or_404(Component, pk=pk)
+    if request.method == 'POST':
+        group = PropertyGroup.objects.filter(pk=request.POST.get('group') or None).first()
+        if group is None:
+            messages.error(request, 'Choose a property group.')
+        else:
+            before = comp.properties.count()
+            _ok, denied = _property_action(request, props.attach_group, comp, group, request.user)
+            if denied:
+                return denied
+            added = comp.properties.count() - before
+            if _ok:
+                messages.success(request, f"Added {added} propert{'y' if added == 1 else 'ies'} from {group.name}."
+                                 if added else f"{group.name}: nothing to add; the component already has them all.")
     return redirect('component-detail', pk=comp.pk)
 
 
@@ -1267,71 +1296,49 @@ def inventory_batch_update_owner(request):
 
 @login_required
 def inventory_property_update(request, pk, property_id):
-    """Inline-edit a property's value/units from the instance detail page.
-    property_id may refer to either an instance-owned PropertyValue or one
-    inherited from the instance's Component (as returned by
-    effective_properties()) -- scoped to one or the other so an unrelated
-    property can't be targeted by guessing an id.
-
-    Editing an instance-owned row updates it in place. Editing an inherited
-    row does NOT mutate the shared component-level default (that would
-    silently change the value for every other instance); instead it
-    creates (or updates) this instance's own override for the same
-    (property_type, tag) pair -- the same effect as using the "Add /
-    Override" form with a matching Property Type and Tag.
-
-    Document/Image property types (and any property that happens to have a
-    file attached) are excluded, same as the component-level version of
-    this feature. Members of the instance's owner_group (or a superuser)
-    only; 403 otherwise -- same authorization pattern as
-    inventory_transfer_owner."""
+    """Set this instance's own value for a property its component carries
+    (hdb.properties.set_instance_value). property_id is the id of the
+    component's ComponentProperty, scoped to this instance's component so an
+    unrelated property can't be targeted by guessing an id. Editing never
+    changes the component's shared value: it creates or updates this
+    instance's override. A blank value removes the override. Fixed
+    properties cannot be overridden. Members of the instance's owner_group
+    (or a superuser) only; 403 otherwise."""
     instance = get_object_or_404(ComponentInstance, pk=pk)
-    pv = get_object_or_404(
-        PropertyValue,
-        Q(component_instance=instance) | Q(component_id=instance.component_id),
-        pk=property_id,
-    )
-    user_group_ids = set(request.user.groups.values_list('id', flat=True))
-    can_edit_properties = (
-        (bool(instance.owner_group_id) and instance.owner_group_id in user_group_ids)
-        or request.user.is_superuser
-    )
+    cp = get_object_or_404(ComponentProperty.objects.select_related('property_def__unit'),
+                           pk=property_id, component_id=instance.component_id)
     if request.method == 'POST':
-        if not can_edit_properties:
-            return HttpResponseForbidden("You don't have permission to edit properties of this instance.")
-        if pv.property_type.handler not in ('document', 'image') and not pv.file:
-            value = request.POST.get('value', '').strip()
-            units = request.POST.get('units', '').strip()
-            if pv.component_instance_id == instance.pk:
-                pv.value = value
-                pv.units = units
-                pv.save()
-            else:
-                override, created = _property_get_or_create(
-                    component_instance=instance, property_type_id=pv.property_type_id, tag=pv.tag,
-                    defaults={'value': value, 'units': units},
-                )
-                if not created:
-                    override.value = value
-                    override.units = units
-                    override.save()
+        _ok, denied = _property_action(
+            request, props.set_instance_value, instance, cp, request.user,
+            raw=request.POST.get('value'), file=request.FILES.get('file'))
+        if denied:
+            return denied
+    return redirect('inventory-detail', pk=instance.pk)
+
+
+@login_required
+def inventory_property_reset(request, pk, property_id):
+    """Delete this instance's override so it inherits the component's value
+    again (hdb.properties.reset_instance_value)."""
+    instance = get_object_or_404(ComponentInstance, pk=pk)
+    cp = get_object_or_404(ComponentProperty, pk=property_id, component_id=instance.component_id)
+    if request.method == 'POST':
+        _ok, denied = _property_action(request, props.reset_instance_value, instance, cp, request.user)
+        if denied:
+            return denied
     return redirect('inventory-detail', pk=instance.pk)
 
 
 @login_required
 def inventory_detail(request, pk):
-    """Instance detail page. Also handles the "Add / Override Property"
-    pop-up form: a POST here (property_type, tag, value, units) creates an
-    instance-level PropertyValue. If its (property_type, tag) matches one
-    inherited from the component, it overrides (hides) that default; if not,
-    it's simply an additional property on this instance alone. See
-    ComponentInstance.effective_properties(). Members of the instance's
-    owner_group (or a superuser) may add/override a property -- 403 on a
-    POST from anyone else, same authorization pattern as
-    inventory_transfer_owner."""
+    """Instance detail page. The Properties panel lists the properties the
+    component carries, each showing this instance's own value if it has
+    overridden it, else the component's (see
+    ComponentInstance.effective_properties()); the edit forms post to
+    inventory_property_update / inventory_property_reset."""
     instance = get_object_or_404(
         ComponentInstance.objects.prefetch_related(
-            'properties__property_type',
+            'overrides__component_property__property_def__unit',
             'log_entries__logged_by',
             'design_installations__element__design',
         ).select_related(
@@ -1346,37 +1353,6 @@ def inventory_detail(request, pk):
         (bool(instance.owner_group_id) and instance.owner_group_id in user_group_ids)
         or request.user.is_superuser
     )
-
-    form_error = None
-    form_data  = {}
-
-    if request.method == 'POST':
-        if not can_edit_properties:
-            return HttpResponseForbidden("You don't have permission to add properties to this instance.")
-        property_type_id = request.POST.get('property_type') or None
-        tag               = request.POST.get('tag', '').strip()
-        value             = request.POST.get('value', '').strip()
-        units             = request.POST.get('units', '').strip()
-        uploaded_file     = request.FILES.get('file')
-        form_data = {'property_type': property_type_id or '', 'tag': tag, 'value': value, 'units': units}
-
-        if not property_type_id:
-            form_error = 'Property Type is required.'
-        else:
-            # Same reasoning as component_detail: (component_instance,
-            # property_type, tag) identifies "the same property" -- update
-            # it in place on resubmission instead of creating a duplicate.
-            pv, created = _property_get_or_create(
-                component_instance=instance, property_type_id=property_type_id, tag=tag,
-                defaults={'value': value, 'units': units, 'file': uploaded_file},
-            )
-            if not created:
-                pv.value = value
-                pv.units = units
-                if uploaded_file:
-                    pv.file = uploaded_file
-                pv.save()
-            return redirect('inventory-detail', pk=instance.pk)
 
     can_transfer_owner = (
         (bool(instance.owner_group_id) and instance.owner_group_id in user_group_ids)
@@ -1405,7 +1381,6 @@ def inventory_detail(request, pk):
     context = {
         'instance':            instance,
         'active_page':         'inventory',
-        'property_types':      PropertyType.objects.order_by('name'),
         'can_edit_properties': can_edit_properties,
         'can_transfer_owner':  can_transfer_owner,
         'can_delete':          can_delete,
@@ -1414,9 +1389,6 @@ def inventory_detail(request, pk):
         'institutions':        Institution.objects.order_by('name'),
         'locations':            Location.item_locations(),
         'missing_identifiers': missing_identifiers,
-        'form_error':      form_error,
-        'form_data':       form_data,
-        'open_modal':      bool(form_error),
     }
     return render(request, 'cdb/inventory_detail.html', context)
 
@@ -1781,15 +1753,15 @@ def design_list(request):
 
 @login_required
 def design_detail(request, pk):
-    """Design detail page. Also handles the "Add Property" pop-up form:
-    a POST here (property_type, tag, value, units) creates a design-level
-    PropertyValue. Members of the design's owner_group (or a superuser) may
-    add a property -- the button is hidden from everyone else, and a POST
-    from anyone else is rejected with 403 (same authorization pattern as
-    design_delete etc.)."""
+    """Design detail page. Also handles the "Add Property" picker: a POST
+    here (property_def, value, file) sets a catalog property on the design
+    (hdb.properties.set_design_value). Members of the design's owner_group
+    (or a superuser) may add a property -- the button is hidden from
+    everyone else, and a POST from anyone else is rejected with 403 (same
+    authorization pattern as design_delete etc.)."""
     design = get_object_or_404(
         Design.objects.prefetch_related(
-            'properties__property_type',
+            Prefetch('properties', queryset=DesignProperty.objects.select_related('property_def__unit')),
             'log_entries__logged_by',
         ).select_related('owner_group', 'owner_user', 'template',
                          'location', 'location__institution'),
@@ -1808,27 +1780,19 @@ def design_detail(request, pk):
     if request.method == 'POST':
         if not can_add_property:
             return HttpResponseForbidden("You don't have permission to add properties to this design.")
-        property_type_id = request.POST.get('property_type') or None
-        tag               = request.POST.get('tag', '').strip()
-        value             = request.POST.get('value', '').strip()
-        units             = request.POST.get('units', '').strip()
-        uploaded_file     = request.FILES.get('file')
-        form_data = {'property_type': property_type_id or '', 'tag': tag, 'value': value, 'units': units}
-
-        if not property_type_id:
-            form_error = 'Property Type is required.'
+        definition = PropertyDef.objects.filter(pk=request.POST.get('property_def') or None).first()
+        form_data = {'property_def': request.POST.get('property_def', '')}
+        if definition is None:
+            form_error = 'Choose a property.'
         else:
-            pv, created = _property_get_or_create(
-                design=design, property_type_id=property_type_id, tag=tag,
-                defaults={'value': value, 'units': units, 'file': uploaded_file},
-            )
-            if not created:
-                pv.value = value
-                pv.units = units
-                if uploaded_file:
-                    pv.file = uploaded_file
-                pv.save()
-            return redirect('design-detail', pk=design.pk)
+            try:
+                props.set_design_value(design, definition, request.user,
+                                       raw=request.POST.get('value', ''), file=request.FILES.get('file'))
+                return redirect('design-detail', pk=design.pk)
+            except PermissionDenied as exc:
+                return HttpResponseForbidden(str(exc))
+            except ValidationError as exc:
+                form_error = ' '.join(exc.messages)
 
     bom_rows = _build_bom(design)
 
@@ -1889,7 +1853,8 @@ def design_detail(request, pk):
         'needs_location':    needs_location,
         'institutions':      Institution.objects.order_by('name'),
         'locations':         Location.objects.select_related('institution').order_by('name'),
-        'property_types':    PropertyType.objects.order_by('name'),
+        'available_defs':    (_available_property_defs([dp.property_def_id for dp in design.properties.all()])
+                              if can_add_property else []),
         'form_error':        form_error,
         'form_data':         form_data,
         'open_modal':        bool(form_error),
@@ -1899,29 +1864,32 @@ def design_detail(request, pk):
 
 @login_required
 def design_property_update(request, pk, property_id):
-    """Inline-edit a design property's value/units from the Properties
-    panel. property_id is scoped to design=pk. Members of the design's
-    owner_group (or a superuser) may edit -- same authorization check as
-    adding a property; a POST from anyone else is rejected with 403.
-    Document/Image property types (and any property that happens to have a
-    file attached) are excluded from editing regardless of group
-    membership, same as the component-level version of this feature."""
+    """Inline-edit a design property's value from the Properties panel
+    (hdb.properties.set_design_value). property_id is scoped to design=pk.
+    Members of the design's owner_group (or a superuser) may edit -- same
+    authorization check as adding a property; anyone else gets a 403. A
+    blank value removes the property."""
     design = get_object_or_404(Design, pk=pk)
-    pv = get_object_or_404(PropertyValue, pk=property_id, design=design)
-
-    user_group_ids = set(request.user.groups.values_list('id', flat=True))
-    can_edit = (
-        (bool(design.owner_group_id) and design.owner_group_id in user_group_ids)
-        or request.user.is_superuser
-    )
-
+    dp = get_object_or_404(DesignProperty.objects.select_related('property_def__unit'),
+                           pk=property_id, design=design)
     if request.method == 'POST':
-        if not can_edit:
-            return HttpResponseForbidden("You don't have permission to edit properties of this design.")
-        if pv.property_type.handler not in ('document', 'image') and not pv.file:
-            pv.value = request.POST.get('value', '').strip()
-            pv.units = request.POST.get('units', '').strip()
-            pv.save()
+        _ok, denied = _property_action(
+            request, props.set_design_value, design, dp.property_def, request.user,
+            raw=request.POST.get('value'), file=request.FILES.get('file'))
+        if denied:
+            return denied
+    return redirect('design-detail', pk=design.pk)
+
+
+@login_required
+def design_property_delete(request, pk, property_id):
+    """Remove a property from a design (and its file, if any)."""
+    design = get_object_or_404(Design, pk=pk)
+    dp = get_object_or_404(DesignProperty, pk=property_id, design=design)
+    if request.method == 'POST':
+        _ok, denied = _property_action(request, props.remove_design_value, dp, request.user)
+        if denied:
+            return denied
     return redirect('design-detail', pk=design.pk)
 
 
